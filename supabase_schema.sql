@@ -1,253 +1,542 @@
 -- ─────────────────────────────────────────────────────────────
--- 숙주·콩나물 영업관리 앱 — Supabase 스키마 (v2)
--- 작성 기준: work/sprouts-app-v2/app.js 가 Supabase REST(/rest/v1)로
---            실제 읽고 쓰는 테이블·컬럼 전수 조사.
+-- 숙주·콩나물 영업관리 앱 — Supabase 스키마 (v3)
+--   v3 = Supabase Auth(이메일+비밀번호) 로그인 + 비로그인(anon) 전면 차단
+--        + DB 트리거가 실제 로그인 계정(auth.uid()) 이름으로 작성자·수정자·이력을 자동 기록
+--
 -- 실행 방법: Supabase 대시보드 > SQL Editor 에 통째로 붙여넣고 Run.
---            (v1 DB에 실행해도 안전한 마이그레이션 겸용 — IF NOT EXISTS / ADD COLUMN IF NOT EXISTS)
+--            (v1·v2 DB에 실행해도 안전한 마이그레이션 겸용 — IF NOT EXISTS / CREATE OR REPLACE)
+--            실제 배포에 실행한 파일은 supabase_migration_v3.sql (ASCII 전용, 같은 내용).
+--            v2로 되돌리기: rollback_to_v2.sql
 --
--- v2 변경 요약
---   · 매출(sales)·계약(contracts) 기능은 앱에서 제거. 두 테이블은 v1 레거시로 남겨 둠(사용 안 함).
---   · accounts / visit_logs : 작성자·수정자·수정시각 + 담당자 + 단가 컬럼 추가
---   · sales_reps    : 영업 담당자(영업한 사람) 이름 목록
---   · activity_logs : 작성·수정·삭제 감사 로그 — anon, authenticated 에 SELECT·INSERT 만 허용!
---                     (UPDATE·DELETE 권한과 정책을 주지 않아 앱·키로도 지울 수 없음)
+-- v3 구조 요약
+--   · profiles    : 로그인 계정 1개당 1행 (id = auth.users.id, email, display_name, role)
+--                   가입(auth.users INSERT) 트리거가 자동 생성 + sales_reps 에 같은 이름이 없으면 자동 추가
+--                   display_name 은 UNIQUE → 남의 이름으로 바꿔 사칭할 수 없음
+--   · current_actor_name() : 지금 로그인한 사람의 표시 이름 (profiles.display_name → jwt email)
+--   · accounts / visit_logs / sales_reps : 트리거가 activity_logs 에 기록
+--       - INSERT : created_by/updated_by/updated_at = 로그인한 본인 이름, activity_logs create
+--       - UPDATE : created_by 는 원래 값 유지, updated_by/updated_at = 본인, 바뀐 필드만 changes 로 기록
+--       - DELETE : 삭제 전 스냅샷 기록 (영업처 삭제 시 함께 지워지는 방문 기록도 related_visit_logs 로 보존)
+--       - 클라이언트가 created_by 나 activity_logs 를 조작해도 무시·거부됨(DB가 덮어씀 / INSERT 권한 없음)
+--   · RLS        : authenticated 만 접근. anon 은 모든 테이블 권한이 회수되어 읽기·쓰기 불가.
+--                   activity_logs 는 authenticated 에게 SELECT 만 허용 (INSERT/UPDATE/DELETE 권한 없음)
+--                   profiles 는 SELECT(팀원 이름 조회) + 본인 행의 display_name 만 UPDATE 가능
+--   · 레거시 v1 테이블(sales, contracts)은 앱에서 사용하지 않으며 anon·authenticated 접근 모두 차단.
 -- ─────────────────────────────────────────────────────────────
 
-create extension if not exists pgcrypto;
+-- ============================================================================
+-- sprouts-sales-app v3 migration  (ASCII-only; run in Supabase SQL Editor)
+--   v3 = Supabase Auth (email + password login)
+--        + anon sees nothing / writes nothing
+--        + created_by / updated_by / activity_logs are written ONLY by DB triggers
+--          using the real logged-in account (auth.uid()) -> no impersonation.
+--   Idempotent: safe to run again.
+-- ============================================================================
 
--- ─────────────────────────────────────────────────────────────
--- 1) accounts — 영업처 (거래처 후보 포함)
---    값 규칙
---      status        : '방문한 곳' | '잠재 고객' | '계약 고객' | '보류' | '포기'
---      rep_name      : 영업 담당자(sales_reps.name) — 자유 텍스트로 저장
---      mung_price    : 숙주 단가 (자유 입력, 예 '1박스 8,000원')
---      bean_price    : 콩나물 단가
---      current_price : 기존 거래처(현재 거래처) 단가
---      price_note    : 단가 메모
---      contact_alert : '⏰ 연락 필요' 또는 null (v1 호환용, v2 폼에서는 안 씀)
---      total_sales_note : 자유 메모 + 앱이 태그를 끼워 저장
---                         [사업자번호:000-00-00000]  [좌표:36.350000,127.384500]
---      possibility   : v27 이전 '가능성' 값(높음/보통/낮음) 보존용 — 새 앱은 쓰지 않음
---      created_by / updated_by / updated_at : 작성자·수정자(작업자 이름)·수정시각
--- ─────────────────────────────────────────────────────────────
-create table if not exists public.accounts (
-  id                uuid primary key default gen_random_uuid(),
-  name              text not null,
-  status            text default '방문한 곳',
-  possibility       text,
-  region            text,
-  industry          text,
-  phone             text,
-  address           text,
-  ceo_name          text,
-  source            text,
-  current_supplier  text,
-  current_price     text,
-  sample_reaction   text,
-  last_visit_date   date,
-  next_contact_date date,
-  sales_date        date,
-  contact_alert     text,
-  total_sales_note  text,
-  rep_name          text,
-  mung_price        text,
-  bean_price        text,
-  price_note        text,
-  created_by        text,
-  updated_by        text,
-  updated_at        timestamptz,
-  created_at        timestamptz not null default now()
+-- ----------------------------------------------------------------------------
+-- 1) profiles : one row per auth user (auto-created by trigger on signup)
+-- ----------------------------------------------------------------------------
+create table if not exists public.profiles (
+  id           uuid primary key references auth.users(id) on delete cascade,
+  email        text not null,
+  display_name text not null,
+  role         text not null default 'member',
+  created_at   timestamptz not null default now()
 );
+create unique index if not exists profiles_display_name_key on public.profiles (display_name);
+alter table public.profiles enable row level security;
 
--- v1 DB용 컬럼 추가 (이미 있으면 건너뜀)
-alter table public.accounts add column if not exists rep_name   text;
-alter table public.accounts add column if not exists mung_price text;
-alter table public.accounts add column if not exists bean_price text;
-alter table public.accounts add column if not exists price_note text;
-alter table public.accounts add column if not exists created_by text;
-alter table public.accounts add column if not exists updated_by text;
-alter table public.accounts add column if not exists updated_at timestamptz;
+-- backfill profiles for any auth user that already exists (normally none)
+insert into public.profiles (id, email, display_name)
+select u.id,
+       coalesce(u.email, ''),
+       coalesce(nullif(btrim(u.raw_user_meta_data ->> 'display_name'), ''),
+                split_part(coalesce(u.email, 'user'), '@', 1))
+  from auth.users u
+ where not exists (select 1 from public.profiles p where p.id = u.id)
+on conflict do nothing;
 
--- ─────────────────────────────────────────────────────────────
--- 2) visit_logs — 방문·응대 기록
---    영업처를 삭제하면 그 영업처의 방문 기록도 함께 삭제(ON DELETE CASCADE)
---    값 규칙
---      log_type       : '방문' | '문의/통화' | '기타'
---      process_status : '접수' | '완료' | '취소'
---      rep_name       : 영업한 사람(sales_reps.name)
---      created_by / updated_by / updated_at : 작성자·수정자·수정시각
--- ─────────────────────────────────────────────────────────────
-create table if not exists public.visit_logs (
-  id             uuid primary key default gen_random_uuid(),
-  account_id     uuid references public.accounts(id) on delete cascade,
-  account_name   text,
-  title          text,
-  visit_date     date,
-  log_type       text default '방문',
-  process_status text default '접수',
-  content        text,
-  rep_name       text,
-  created_by     text,
-  updated_by     text,
-  updated_at     timestamptz,
-  created_at     timestamptz not null default now()
-);
+-- ----------------------------------------------------------------------------
+-- 2) helper: the REAL logged-in actor name (never taken from the client)
+-- ----------------------------------------------------------------------------
+create or replace function public.current_actor_name()
+returns text
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select coalesce(
+    nullif(current_setting('sprouts.actor_override', true), ''),
+    (select p.display_name from public.profiles p where p.id = auth.uid()),
+    nullif(auth.jwt() ->> 'email', ''),
+    '알 수 없음'
+  );
+$$;
 
-alter table public.visit_logs add column if not exists rep_name   text;
-alter table public.visit_logs add column if not exists created_by text;
-alter table public.visit_logs add column if not exists updated_by text;
-alter table public.visit_logs add column if not exists updated_at timestamptz;
+-- ----------------------------------------------------------------------------
+-- 3) helpers for the audit snapshots (same display rules as the app)
+-- ----------------------------------------------------------------------------
+create or replace function public.sprouts_disp(field text, val jsonb)
+returns text
+language sql
+immutable
+as $$
+  select case
+    when val is null or jsonb_typeof(val) = 'null' then ''
+    when jsonb_typeof(val) = 'string' then
+      case when field = 'total_sales_note'
+        then btrim(regexp_replace(val #>> '{}', '\s*\[[^\]]*\]\s*', ' ', 'g'))
+        else val #>> '{}' end
+    when field = 'active' then
+      case when val = 'true'::jsonb then '활성' else '비활성' end
+    else val #>> '{}'
+  end;
+$$;
 
--- ─────────────────────────────────────────────────────────────
--- 3) sales_reps — 영업 담당자(영업한 사람) 목록
---    · 이미 기록에 쓰인 이름은 앱에서 삭제 대신 active=false 로 비활성화한다.
---    · 현재 작업자(내 이름)는 앱이 localStorage 에 이름으로 기억한다.
--- ─────────────────────────────────────────────────────────────
-create table if not exists public.sales_reps (
-  id         uuid primary key default gen_random_uuid(),
-  name       text not null unique,
-  phone      text,
-  role       text default '영업',
-  active     boolean not null default true,
-  created_at timestamptz not null default now()
-);
+create or replace function public.sprouts_changes(old_row jsonb, new_row jsonb, fields text[])
+returns jsonb
+language sql
+immutable
+as $$
+  select coalesce(
+    jsonb_agg(
+      jsonb_build_object(
+        'field',  f,
+        'before', public.sprouts_disp(f, old_row -> f),
+        'after',  public.sprouts_disp(f, new_row -> f)
+      ) order by ord
+    ),
+    '[]'::jsonb
+  )
+  from unnest(fields) with ordinality as u(f, ord)
+  where public.sprouts_disp(f, old_row -> f) is distinct from public.sprouts_disp(f, new_row -> f);
+$$;
 
--- ─────────────────────────────────────────────────────────────
--- 4) activity_logs — 작성·수정·삭제 감사 로그
---    · actor_name  : 작성/수정/삭제한 작업자 이름
---    · action      : 'create' | 'update' | 'delete'
---    · target_type : 'account' | 'visit_log' | 'sales_rep'
---    · target_id   : 대상 레코드 uuid (문자열)
---    · target_name : 상호명 또는 담당자명
---    · summary     : 예) "홍길동 님이 [매일시장 정림점] 영업처를 삭제했습니다."
---    · snapshot    : jsonb — 생성/수정 시 변경 전·후, 삭제 시 삭제된 레코드 전체 스냅샷
---                    (영업처 삭제 시 함께 지워진 방문 기록도 related_visit_logs 로 보존)
---    · 🔒 이 테이블은 SELECT·INSERT 만 허용한다. UPDATE·DELETE 권한/정책 없음!
--- ─────────────────────────────────────────────────────────────
-create table if not exists public.activity_logs (
-  id          uuid primary key default gen_random_uuid(),
-  actor_name  text not null,
-  action      text not null check (action in ('create', 'update', 'delete')),
-  target_type text not null,
-  target_id   text,
-  target_name text,
-  summary     text not null,
-  snapshot    jsonb,
-  created_at  timestamptz not null default now()
-);
+-- ----------------------------------------------------------------------------
+-- 4) auth.users INSERT -> profiles row + sales_reps member entry
+-- ----------------------------------------------------------------------------
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_base text;
+  v_name text;
+  v_i    int := 1;
+begin
+  v_base := btrim(coalesce(nullif(new.raw_user_meta_data ->> 'display_name', ''),
+                           split_part(coalesce(new.email, 'user'), '@', 1)));
+  if v_base = '' then
+    v_base := split_part(coalesce(new.email, 'user'), '@', 1);
+  end if;
+  v_name := v_base;
+  while exists (select 1 from public.profiles p where p.display_name = v_name) loop
+    v_i := v_i + 1;
+    v_name := v_base || ' (' || v_i || ')';
+  end loop;
 
--- ─────────────────────────────────────────────────────────────
--- 5) v1 레거시 테이블 (v2 앱은 읽지도 쓰지도 않음 — 과거 데이터 보존용)
---    sales      : 매출·지출(매입대금) 기록
---    contracts  : 계약
--- ─────────────────────────────────────────────────────────────
-create table if not exists public.sales (
-  id             uuid primary key default gen_random_uuid(),
-  account_id     uuid references public.accounts(id) on delete set null,
-  account_name   text,
-  summary        text,
-  amount         bigint,
-  quantity       text,
-  sale_date      date,
-  payment_method text,
-  payment_status text default '입금 완료',
-  paid_date      date,
-  items          text,
-  memo           text,
-  created_at     timestamptz not null default now()
-);
+  insert into public.profiles (id, email, display_name)
+  values (new.id, coalesce(new.email, ''), v_name)
+  on conflict (id) do nothing;
 
-create table if not exists public.contracts (
-  id              uuid primary key default gen_random_uuid(),
-  account_id      uuid references public.accounts(id) on delete set null,
-  account_name    text,
-  contract_name   text,
-  contract_amount bigint,
-  contract_status text default '진행 중',
-  contract_date   date,
-  delivery_cycle  text,
-  contract_period text,
-  contract_items  text,
-  memo            text,
-  created_at      timestamptz not null default now()
-);
+  -- attribute the auto-added sales_reps row to the new member in activity_logs
+  perform set_config('sprouts.actor_override', v_name, true);
+  insert into public.sales_reps (name, active)
+  select v_name, true
+  where not exists (select 1 from public.sales_reps r where r.name = v_name)
+  on conflict (name) do nothing;
+  perform set_config('sprouts.actor_override', '', true);
 
--- ─────────────────────────────────────────────────────────────
--- 조회 성능용 인덱스
--- ─────────────────────────────────────────────────────────────
-create index if not exists idx_accounts_name          on public.accounts (name);
-create index if not exists idx_accounts_status        on public.accounts (status);
-create index if not exists idx_accounts_rep_name      on public.accounts (rep_name);
-create index if not exists idx_visit_logs_account_id  on public.visit_logs (account_id);
-create index if not exists idx_visit_logs_visit_date  on public.visit_logs (visit_date desc);
-create index if not exists idx_visit_logs_rep_name    on public.visit_logs (rep_name);
-create index if not exists idx_sales_reps_name        on public.sales_reps (name);
-create index if not exists idx_activity_logs_created  on public.activity_logs (created_at desc);
-create index if not exists idx_activity_logs_action   on public.activity_logs (action);
-create index if not exists idx_activity_logs_actor    on public.activity_logs (actor_name);
-create index if not exists idx_activity_logs_target   on public.activity_logs (target_type, target_id);
+  return new;
+end;
+$$;
 
--- ─────────────────────────────────────────────────────────────
--- RLS(행 수준 보안) 정책
---
--- 이 앱은 로그인 기능이 없고, config.js 에 넣은 anon(publishable) key 하나로
--- 브라우저에서 바로 Supabase REST 를 읽고 씁니다.
---   · accounts / visit_logs / sales_reps : anon·authenticated 에게 읽기·쓰기 허용
---   · activity_logs                      : SELECT·INSERT 만 허용 (수정·삭제 불가 — 감사 로그 보호)
---
--- ⚠️ 주의: anon key 와 배포 주소를 아는 사람은 누구나 영업처·방문 기록을 수정·삭제할 수 있습니다.
---    누가 했는지는 activity_logs 에 이름과 스냅샷으로 남지만, 막을 수는 없습니다.
---    함께 쓰는 사람에게만 주소를 공유하고, 더 잠그려면 Supabase Auth 로그인을 붙이세요.
---    activity_logs 는 키를 알아도 UPDATE·DELETE 가 권한 단계에서 거부됩니다.
--- ─────────────────────────────────────────────────────────────
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- ----------------------------------------------------------------------------
+-- 5) accounts : force created_by / updated_by + audit trail
+-- ----------------------------------------------------------------------------
+create or replace function public.sprouts_accounts_before()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor text;
+begin
+  v_actor := public.current_actor_name();
+  if tg_op = 'INSERT' then
+    new.created_by := v_actor;
+    new.updated_by := v_actor;
+    new.updated_at := now();
+    if new.created_at is null then new.created_at := now(); end if;
+  else
+    new.created_by := old.created_by;
+    new.created_at := old.created_at;
+    new.updated_by := v_actor;
+    new.updated_at := now();
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function public.sprouts_accounts_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor   text;
+  v_changes jsonb;
+  v_fields  text[] := array['name','status','rep_name','region','industry','phone','address','ceo_name','source','current_supplier','current_price','mung_price','bean_price','price_note','sample_reaction','last_visit_date','next_contact_date','total_sales_note'];
+begin
+  if auth.uid() is null and nullif(current_setting('sprouts.actor_override', true), '') is null then
+    return new;
+  end if;
+  v_actor := public.current_actor_name();
+
+  if tg_op = 'INSERT' then
+    insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+    values (
+      v_actor, 'create', 'account', new.id::text, new.name,
+      v_actor || ' 님이 ' || '[' || coalesce(new.name, '') || '] 영업처를 등록했습니다.',
+      jsonb_build_object('after', to_jsonb(new))
+    );
+    return new;
+  end if;
+
+  v_changes := public.sprouts_changes(to_jsonb(old), to_jsonb(new), v_fields);
+  if jsonb_array_length(v_changes) = 0 then
+    return new;
+  end if;
+  insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+  values (
+    v_actor, 'update', 'account', new.id::text, new.name,
+    v_actor || ' 님이 ' || '[' || coalesce(new.name, '') || '] 영업처를 수정했습니다.',
+    jsonb_build_object('before', to_jsonb(old), 'after', to_jsonb(new), 'changes', v_changes)
+  );
+  return new;
+end;
+$$;
+
+create or replace function public.sprouts_accounts_delete_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor text := public.current_actor_name();
+  v_rel   jsonb;
+  v_n     int;
+begin
+  if auth.uid() is null and nullif(current_setting('sprouts.actor_override', true), '') is null then
+    return old;
+  end if;
+  select coalesce(jsonb_agg(to_jsonb(v) order by v.visit_date desc nulls last, v.created_at desc), '[]'::jsonb)
+    into v_rel
+    from public.visit_logs v
+   where v.account_id = old.id;
+  v_n := jsonb_array_length(v_rel);
+
+  insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+  values (
+    v_actor, 'delete', 'account', old.id::text, old.name,
+    v_actor || ' 님이 ' || '[' || coalesce(old.name, '') || '] 영업처를 삭제했습니다.'
+      || case when v_n > 0 then ' (방문 기록 ' || v_n || '건 함께 삭제)' else '' end,
+    jsonb_build_object('record', to_jsonb(old), 'related_visit_logs', v_rel)
+  );
+  return old;
+end;
+$$;
+
+drop trigger if exists sprouts_accounts_before on public.accounts;
+create trigger sprouts_accounts_before
+  before insert or update on public.accounts
+  for each row execute function public.sprouts_accounts_before();
+
+drop trigger if exists sprouts_accounts_audit on public.accounts;
+create trigger sprouts_accounts_audit
+  after insert or update on public.accounts
+  for each row execute function public.sprouts_accounts_audit();
+
+drop trigger if exists sprouts_accounts_delete_audit on public.accounts;
+create trigger sprouts_accounts_delete_audit
+  before delete on public.accounts
+  for each row execute function public.sprouts_accounts_delete_audit();
+
+-- ----------------------------------------------------------------------------
+-- 6) visit_logs : force created_by / updated_by + audit trail
+-- ----------------------------------------------------------------------------
+create or replace function public.sprouts_visit_logs_before()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor text;
+begin
+  v_actor := public.current_actor_name();
+  if tg_op = 'INSERT' then
+    new.created_by := v_actor;
+    new.updated_by := v_actor;
+    new.updated_at := now();
+    if new.created_at is null then new.created_at := now(); end if;
+  else
+    new.created_by := old.created_by;
+    new.created_at := old.created_at;
+    new.updated_by := v_actor;
+    new.updated_at := now();
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function public.sprouts_visit_logs_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor   text;
+  v_tname   text;
+  v_changes jsonb;
+  v_fields  text[] := array['account_name','rep_name','title','visit_date','log_type','process_status','content'];
+begin
+  if auth.uid() is null and nullif(current_setting('sprouts.actor_override', true), '') is null then
+    return new;
+  end if;
+  v_actor := public.current_actor_name();
+  v_tname := coalesce(nullif(new.account_name, ''), nullif(new.title, ''), '방문 기록');
+
+  if tg_op = 'INSERT' then
+    insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+    values (
+      v_actor, 'create', 'visit_log', new.id::text, v_tname,
+      v_actor || ' 님이 ' || '[' || v_tname || '] 방문 기록을 등록했습니다.',
+      jsonb_build_object('after', to_jsonb(new))
+    );
+    return new;
+  end if;
+
+  v_changes := public.sprouts_changes(to_jsonb(old), to_jsonb(new), v_fields);
+  if jsonb_array_length(v_changes) = 0 then
+    return new;
+  end if;
+  insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+  values (
+    v_actor, 'update', 'visit_log', new.id::text, v_tname,
+    v_actor || ' 님이 ' || '[' || v_tname || '] 방문 기록을 수정했습니다.',
+    jsonb_build_object('before', to_jsonb(old), 'after', to_jsonb(new), 'changes', v_changes)
+  );
+  return new;
+end;
+$$;
+
+create or replace function public.sprouts_visit_logs_delete_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor text := public.current_actor_name();
+  v_tname text := coalesce(nullif(old.account_name, ''), nullif(old.title, ''), '방문 기록');
+begin
+  if auth.uid() is null and nullif(current_setting('sprouts.actor_override', true), '') is null then
+    return old;
+  end if;
+  -- cascaded together with its account: the account delete log already carries it
+  if old.account_id is not null
+     and not exists (select 1 from public.accounts a where a.id = old.account_id) then
+    return old;
+  end if;
+  insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+  values (
+    v_actor, 'delete', 'visit_log', old.id::text, v_tname,
+    v_actor || ' 님이 ' || '[' || v_tname || '] 방문 기록을 삭제했습니다.',
+    jsonb_build_object('record', to_jsonb(old))
+  );
+  return old;
+end;
+$$;
+
+drop trigger if exists sprouts_visit_logs_before on public.visit_logs;
+create trigger sprouts_visit_logs_before
+  before insert or update on public.visit_logs
+  for each row execute function public.sprouts_visit_logs_before();
+
+drop trigger if exists sprouts_visit_logs_audit on public.visit_logs;
+create trigger sprouts_visit_logs_audit
+  after insert or update on public.visit_logs
+  for each row execute function public.sprouts_visit_logs_audit();
+
+drop trigger if exists sprouts_visit_logs_delete_audit on public.visit_logs;
+create trigger sprouts_visit_logs_delete_audit
+  before delete on public.visit_logs
+  for each row execute function public.sprouts_visit_logs_delete_audit();
+
+-- ----------------------------------------------------------------------------
+-- 7) sales_reps : audit trail (member list stays editable by logged-in team)
+-- ----------------------------------------------------------------------------
+create or replace function public.sprouts_sales_reps_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor   text;
+  v_changes jsonb;
+  v_fields  text[] := array['name','role','phone','active'];
+begin
+  if auth.uid() is null and nullif(current_setting('sprouts.actor_override', true), '') is null then
+    return new;
+  end if;
+  v_actor := public.current_actor_name();
+
+  if tg_op = 'INSERT' then
+    insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+    values (
+      v_actor, 'create', 'sales_rep', new.id::text, new.name,
+      v_actor || ' 님이 ' || '담당자 [' || coalesce(new.name, '') || '] 님을 등록했습니다.',
+      jsonb_build_object('after', to_jsonb(new))
+    );
+    return new;
+  end if;
+
+  v_changes := public.sprouts_changes(to_jsonb(old), to_jsonb(new), v_fields);
+  if jsonb_array_length(v_changes) = 0 then
+    return new;
+  end if;
+  insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+  values (
+    v_actor, 'update', 'sales_rep', new.id::text, new.name,
+    v_actor || ' 님이 ' || '담당자 [' || coalesce(new.name, '') || '] 정보를 수정했습니다.',
+    jsonb_build_object('before', to_jsonb(old), 'after', to_jsonb(new), 'changes', v_changes)
+  );
+  return new;
+end;
+$$;
+
+create or replace function public.sprouts_sales_reps_delete_audit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_actor text := public.current_actor_name();
+begin
+  if auth.uid() is null and nullif(current_setting('sprouts.actor_override', true), '') is null then
+    return old;
+  end if;
+  insert into public.activity_logs (actor_name, action, target_type, target_id, target_name, summary, snapshot)
+  values (
+    v_actor, 'delete', 'sales_rep', old.id::text, old.name,
+    v_actor || ' 님이 ' || '담당자 [' || coalesce(old.name, '') || '] 님을 삭제했습니다.',
+    jsonb_build_object('record', to_jsonb(old))
+  );
+  return old;
+end;
+$$;
+
+drop trigger if exists sprouts_sales_reps_audit on public.sales_reps;
+create trigger sprouts_sales_reps_audit
+  after insert or update on public.sales_reps
+  for each row execute function public.sprouts_sales_reps_audit();
+
+drop trigger if exists sprouts_sales_reps_delete_audit on public.sales_reps;
+create trigger sprouts_sales_reps_delete_audit
+  before delete on public.sales_reps
+  for each row execute function public.sprouts_sales_reps_delete_audit();
+
+-- ----------------------------------------------------------------------------
+-- 8) row level security : authenticated only (anon locked out completely)
+-- ----------------------------------------------------------------------------
+-- drop v1 / v2 open policies
+drop policy if exists sprouts_all_accounts   on public.accounts;
+drop policy if exists sprouts_all_visit_logs on public.visit_logs;
+drop policy if exists sprouts_all_sales_reps on public.sales_reps;
+drop policy if exists sprouts_all_sales      on public.sales;
+drop policy if exists sprouts_all_contracts  on public.contracts;
+drop policy if exists sprouts_select_activity_logs on public.activity_logs;
+drop policy if exists sprouts_insert_activity_logs on public.activity_logs;
+drop policy if exists sprouts_update_activity_logs on public.activity_logs;
+drop policy if exists sprouts_delete_activity_logs on public.activity_logs;
+
+-- drop v3 policies too (re-run safety)
+drop policy if exists sprouts_auth_accounts        on public.accounts;
+drop policy if exists sprouts_auth_visit_logs      on public.visit_logs;
+drop policy if exists sprouts_auth_sales_reps      on public.sales_reps;
+drop policy if exists sprouts_auth_select_activity_logs on public.activity_logs;
+drop policy if exists sprouts_auth_select_profiles on public.profiles;
+drop policy if exists sprouts_auth_update_profiles on public.profiles;
+
 alter table public.accounts      enable row level security;
 alter table public.visit_logs    enable row level security;
 alter table public.sales_reps    enable row level security;
 alter table public.activity_logs enable row level security;
 alter table public.sales         enable row level security;
 alter table public.contracts     enable row level security;
+alter table public.profiles      enable row level security;
 
--- 기존 정책이 있으면 지우고 다시 생성 (여러 번 실행해도 안전)
-drop policy if exists sprouts_all_accounts   on public.accounts;
-drop policy if exists sprouts_all_visit_logs on public.visit_logs;
-drop policy if exists sprouts_all_sales_reps on public.sales_reps;
+create policy sprouts_auth_accounts on public.accounts
+  for all to authenticated using (true) with check (true);
 
-create policy sprouts_all_accounts on public.accounts
-  for all to anon, authenticated
-  using (true) with check (true);
+create policy sprouts_auth_visit_logs on public.visit_logs
+  for all to authenticated using (true) with check (true);
 
-create policy sprouts_all_visit_logs on public.visit_logs
-  for all to anon, authenticated
-  using (true) with check (true);
+create policy sprouts_auth_sales_reps on public.sales_reps
+  for all to authenticated using (true) with check (true);
 
-create policy sprouts_all_sales_reps on public.sales_reps
-  for all to anon, authenticated
-  using (true) with check (true);
+-- activity_logs : read only for members. Rows are inserted ONLY by SECURITY DEFINER triggers.
+create policy sprouts_auth_select_activity_logs on public.activity_logs
+  for select to authenticated using (true);
 
--- activity_logs : SELECT·INSERT 정책만 존재. UPDATE·DELETE 정책은 만들지 않는다.
-drop policy if exists sprouts_select_activity_logs on public.activity_logs;
-drop policy if exists sprouts_insert_activity_logs on public.activity_logs;
-drop policy if exists sprouts_delete_activity_logs on public.activity_logs;
-drop policy if exists sprouts_update_activity_logs on public.activity_logs;
+create policy sprouts_auth_select_profiles on public.profiles
+  for select to authenticated using (true);
 
-create policy sprouts_select_activity_logs on public.activity_logs
-  for select to anon, authenticated
-  using (true);
+create policy sprouts_auth_update_profiles on public.profiles
+  for update to authenticated using (id = auth.uid()) with check (id = auth.uid());
 
-create policy sprouts_insert_activity_logs on public.activity_logs
-  for insert to anon, authenticated
-  with check (true);
+-- ----------------------------------------------------------------------------
+-- 9) table privileges : anon gets NOTHING
+-- ----------------------------------------------------------------------------
+grant usage on schema public to authenticated;
 
--- PostgREST(anon·authenticated) 용 테이블 권한
-grant usage on schema public to anon, authenticated;
+revoke all on public.accounts      from anon, public;
+revoke all on public.visit_logs    from anon, public;
+revoke all on public.sales_reps    from anon, public;
+revoke all on public.activity_logs from anon, public;
+revoke all on public.sales         from anon, public;
+revoke all on public.contracts     from anon, public;
+revoke all on public.profiles      from anon, public;
 
-grant select, insert, update, delete on public.accounts   to anon, authenticated;
-grant select, insert, update, delete on public.visit_logs to anon, authenticated;
-grant select, insert, update, delete on public.sales_reps to anon, authenticated;
+revoke all on public.accounts      from authenticated;
+revoke all on public.visit_logs    from authenticated;
+revoke all on public.sales_reps    from authenticated;
+revoke all on public.activity_logs from authenticated;
+revoke all on public.sales         from authenticated;
+revoke all on public.contracts     from authenticated;
+revoke all on public.profiles      from authenticated;
 
--- 🔒 activity_logs 는 SELECT·INSERT 만! (Supabase 기본 권한이 ALL 로 들어오므로 먼저 회수)
-revoke all on public.activity_logs from anon, authenticated, public;
-grant select, insert on public.activity_logs to anon, authenticated;
+grant select, insert, update, delete on public.accounts   to authenticated;
+grant select, insert, update, delete on public.visit_logs to authenticated;
+grant select, insert, update, delete on public.sales_reps to authenticated;
+grant select on public.activity_logs to authenticated;
+grant select on public.profiles to authenticated;
+grant update (display_name) on public.profiles to authenticated;
+-- legacy v1 tables (sales, contracts): no app access at all anymore
 
--- 스키마 변경을 PostgREST 캐시에 즉시 반영
 notify pgrst, 'reload schema';

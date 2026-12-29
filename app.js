@@ -1,7 +1,7 @@
-/* 숙주·콩나물 영업관리 앱 v2 · Supabase REST 직접 연동
- *  - 매출/지출/거래명세서 제거 → 지도·영업처·방문·이력(감사 로그)·설정(담당자 관리)
- *  - 단가(숙주/콩나물/현재 단가/단가 메모) · 담당자(sales_reps) · 작업자 선택
- *  - 작성·수정·삭제 감사 로그(activity_logs, insert/select 전용)
+/* 숙주·콩나물 영업관리 앱 v3 · Supabase Auth(이메일+비밀번호) 로그인 + Supabase REST 직접 연동
+ *  - 로그인한 계정으로만 지도·영업처·방문·이력·설정 사용 (비로그인 접근은 DB에서도 차단)
+ *  - 작성자·수정자·삭제자와 이력(activity_logs)은 DB 트리거가 로그인한 본인 이름으로 자동 기록
+ *  - 로그인 세션은 자동 갱신되어 한 번 로그인하면 폰·PC에서 유지
  */
 (() => {
   'use strict';
@@ -10,7 +10,7 @@
   const APP_TITLE = CFG.APP_TITLE || '숙주·콩나물 영업관리';
   const API = (CFG.SUPABASE_URL || '').replace(/\/+$/, '');
   const KEY = CFG.SUPABASE_ANON_KEY || '';
-  const WORKER_KEY = 'sprouts_current_worker_v2';
+  const AUTH_KEY = 'sprouts_auth_v3';
   const PROSPECT_CATS = [
     { key: '개인마트·식자재마트', label: '개인마트·식자재마트', color: '#7C3AED' },
     { key: '야채·청과·시장', label: '야채·청과·시장', color: '#10B981' },
@@ -33,7 +33,14 @@
   const S = {
     tab: 'map',
     ready: false,
-    rep: safeGet(WORKER_KEY),
+    // v3 로그인 상태
+    auth: null,          // { access_token, refresh_token, expires_at, user_id, email }
+    profile: null,       // { id, email, display_name, role }
+    authMode: 'login',   // 'login' | 'signup'
+    authBusy: false,
+    authError: '',
+    authNotice: '',
+    prefillEmail: '',
     accounts: [],
     logs: [],
     reps: [],
@@ -191,28 +198,241 @@
     toast._t = setTimeout(() => toastEl.classList.remove('show'), 2600);
   }
 
-  /* ---------------- API ---------------- */
+  /* ---------------- 인증 (Supabase Auth · 이메일 + 비밀번호) ---------------- */
+  const enc = (v) => encodeURIComponent(v);
+  const myName = () => (S.profile && S.profile.display_name) || '';
+
+  const authStore = {
+    load() {
+      try {
+        const raw = localStorage.getItem(AUTH_KEY);
+        if (!raw) return null;
+        const s = JSON.parse(raw);
+        return s && s.refresh_token ? s : null;
+      } catch (_) { return null; }
+    },
+    save(s) { try { localStorage.setItem(AUTH_KEY, JSON.stringify(s)); } catch (_) {} },
+    clear() { try { localStorage.removeItem(AUTH_KEY); } catch (_) {} },
+  };
+
+  function jwtPayload(token) {
+    try {
+      const part = String(token || '').split('.')[1] || '';
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+      const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      return JSON.parse(new TextDecoder().decode(bytes));
+    } catch (_) { return {}; }
+  }
+
+  const authMsgRaw = (data) => (data && (data.msg || data.error_description || data.message || data.error)) || '';
+  function explainAuthError(status, data) {
+    const raw = String(authMsgRaw(data) || '');
+    const low = raw.toLowerCase();
+    if (low.includes('invalid login credentials')) return '이메일 또는 비밀번호가 맞지 않아요.';
+    if (low.includes('email not confirmed')) return '아직 이메일 확인이 안 됐어요. 받은 메일함의 확인 링크를 먼저 눌러 주세요.';
+    if (low.includes('already registered') || low.includes('already been registered')) return '이미 가입된 이메일이에요. 로그인해 주세요.';
+    if (low.includes('password') && (low.includes('6') || low.includes('least') || low.includes('length') || low.includes('weak'))) return '비밀번호는 6자 이상으로 정해 주세요.';
+    if (low.includes('unable to validate email') || low.includes('invalid email') || (low.includes('email address') && low.includes('invalid'))) return '이메일 주소 형식을 확인해 주세요.';
+    if (low.includes('signups not allowed') || low.includes('signup is disabled')) return '지금은 새 가입을 받지 않고 있어요.';
+    if (status === 429 || low.includes('rate limit') || low.includes('too many')) return '잠시 후 다시 시도해 주세요. (요청이 너무 많아요)';
+    if (low.includes('failed to fetch') || low.includes('networkerror')) return '인터넷 연결을 확인해 주세요.';
+    return raw || '요청을 처리하지 못했어요. 잠시 후 다시 시도해 주세요.';
+  }
+
+  async function authCall(path, { method = 'POST', body, token } = {}) {
+    const headers = { apikey: KEY, 'Content-Type': 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    let res;
+    try {
+      res = await fetch(`${API}/auth/v1${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (_) {
+      return { ok: false, status: 0, data: null };
+    }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  function applySession(tok) {
+    if (!tok || !tok.access_token || !tok.refresh_token) return null;
+    const prev = S.auth || {};
+    const claims = tok.user || jwtPayload(tok.access_token);
+    const expiresAt = Number(tok.expires_at) || (Math.floor(Date.now() / 1000) + Number(tok.expires_in || 3600));
+    const session = {
+      access_token: tok.access_token,
+      refresh_token: tok.refresh_token,
+      expires_at: expiresAt,
+      user_id: claims.id || claims.sub || prev.user_id || '',
+      email: claims.email || prev.email || '',
+    };
+    S.auth = session;
+    authStore.save(session);
+    return session;
+  }
+
+  let _refreshPromise = null;
+  // true = 갱신됨, false = 세션 무효(다시 로그인), null = 네트워크 문제(세션은 그대로 둠)
+  async function refreshSession() {
+    if (!S.auth || !S.auth.refresh_token) return false;
+    if (_refreshPromise) return _refreshPromise;
+    _refreshPromise = (async () => {
+      const cur = S.auth;
+      const r = await authCall('/token?grant_type=refresh_token', { body: { refresh_token: cur.refresh_token } });
+      if (r.ok && r.data && r.data.access_token) {
+        applySession(r.data);
+        return true;
+      }
+      return r.status === 0 ? null : false;
+    })();
+    try { return await _refreshPromise; } finally { _refreshPromise = null; }
+  }
+
+  async function ensureAccessToken() {
+    if (!S.auth) return false;
+    const now = Math.floor(Date.now() / 1000);
+    if (!S.auth.expires_at || S.auth.expires_at - now < 60) {
+      return await refreshSession();
+    }
+    return true;
+  }
+
+  // 이메일 확인 링크 등으로 돌아온 주소(#access_token=...)를 세션으로 받아들임
+  function pickHashSession() {
+    try {
+      const h = new URLSearchParams(String(location.hash || '').replace(/^#/, ''));
+      const at = h.get('access_token');
+      const rt = h.get('refresh_token');
+      if (!at || !rt) return false;
+      applySession({
+        access_token: at,
+        refresh_token: rt,
+        expires_at: Number(h.get('expires_at')) || undefined,
+        expires_in: Number(h.get('expires_in')) || 3600,
+      });
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
+      return true;
+    } catch (_) { return false; }
+  }
+
+  function sessionLost(msg) {
+    authStore.clear();
+    S.auth = null;
+    S.profile = null;
+    S.accounts = [];
+    S.logs = [];
+    S.reps = [];
+    S.activity = [];
+    S.ready = false;
+    S.tab = 'map';
+    S.authBusy = false;
+    S.authMode = 'login';
+    S.authError = msg || '';
+    S.authNotice = '';
+    closeSheet(true, true);
+    renderAuth();
+  }
+
+  async function fetchProfile() {
+    if (!S.auth || !S.auth.user_id) return null;
+    const rows = await rest(`/profiles?id=eq.${enc(S.auth.user_id)}&select=id,email,display_name,role`);
+    S.profile = (Array.isArray(rows) && rows[0]) || null;
+    return S.profile;
+  }
+
+  async function doSignIn(email, password) {
+    const r = await authCall('/token?grant_type=password', { body: { email, password } });
+    if (!r.ok || !r.data || !r.data.access_token) {
+      throw new Error(explainAuthError(r.status, r.data));
+    }
+    applySession(r.data);
+  }
+
+  async function doSignUp(displayName, email, password) {
+    const r = await authCall('/signup', { body: { email, password, data: { display_name: displayName } } });
+    if (!r.ok) throw new Error(explainAuthError(r.status, r.data));
+    const d = r.data || {};
+    if (d.access_token && d.refresh_token) {
+      applySession(d); // 이메일 확인 없이 바로 로그인되는 설정일 때
+      return { loggedIn: true };
+    }
+    if (Array.isArray(d.identities) && d.identities.length === 0) {
+      return { loggedIn: false, already: true };
+    }
+    return { loggedIn: false, already: false };
+  }
+
+  async function afterLogin() {
+    const prof = await fetchProfile();
+    if (!prof) throw new Error('계정 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.');
+    await loadAll();
+  }
+
+  async function doSignOut() {
+    const tok = S.auth && S.auth.access_token;
+    if (tok) { try { await authCall('/logout', { token: tok }); } catch (_) {} }
+    authStore.clear();
+    S.auth = null;
+    S.profile = null;
+    S.accounts = [];
+    S.logs = [];
+    S.reps = [];
+    S.activity = [];
+    S.ready = false;
+    S.tab = 'map';
+    S.authMode = 'login';
+    S.authError = '';
+    S.authNotice = '로그아웃했어요. 다시 로그인해 주세요.';
+    closeSheet(true, true);
+    renderAuth();
+  }
+
+  /* ---------------- API (로그인 토큰으로만 접근) ---------------- */
   async function rest(path, { method = 'GET', body, prefer } = {}) {
-    const headers = { apikey: KEY, Authorization: 'Bearer ' + KEY, 'Content-Type': 'application/json' };
-    if (prefer) headers.Prefer = prefer;
-    const res = await fetch(API + '/rest/v1' + path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    if (!S.auth) throw new Error('로그인이 필요해요');
+    const call = () => {
+      const headers = { apikey: KEY, Authorization: 'Bearer ' + S.auth.access_token, 'Content-Type': 'application/json' };
+      if (prefer) headers.Prefer = prefer;
+      return fetch(API + '/rest/v1' + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    };
+    let res;
+    try {
+      await ensureAccessToken();
+      res = await call();
+      if (res.status === 401) {
+        const refreshed = await refreshSession();
+        if (refreshed === true) res = await call();
+      }
+    } catch (_) {
+      throw new Error('인터넷 연결을 확인해 주세요');
+    }
+    if (res.status === 401) {
+      sessionLost('로그인이 만료됐어요. 다시 로그인해 주세요.');
+      throw new Error('로그인이 만료됐어요. 다시 로그인해 주세요.');
+    }
     const text = await res.text();
     if (!res.ok) throw new Error((text || res.statusText || '요청 실패').slice(0, 200));
     return text ? JSON.parse(text) : null;
   }
-  const enc = (v) => encodeURIComponent(v);
 
   async function loadAll() {
-    const [accounts, logs, reps, activity] = await Promise.all([
+    const [profiles, accounts, logs, reps, activity] = await Promise.all([
+      rest(`/profiles?id=eq.${enc(S.auth.user_id)}&select=id,email,display_name,role`),
       rest('/accounts?select=*&order=name.asc'),
       rest('/visit_logs?select=*&order=visit_date.desc.nullslast,created_at.desc'),
       rest('/sales_reps?select=*&order=created_at.asc'),
       rest('/activity_logs?select=*&order=created_at.desc&limit=500'),
     ]);
+    if (Array.isArray(profiles) && profiles[0]) S.profile = profiles[0];
     S.accounts = accounts || [];
     S.logs = logs || [];
     S.reps = reps || [];
@@ -226,40 +446,10 @@
   const patchRep = (id, patch) => rest(`/sales_reps?id=eq.${enc(id)}`, { method: 'PATCH', body: patch });
   const deleteRow = (table, id) => rest(`/${table}?id=eq.${enc(id)}`, { method: 'DELETE' });
 
-  /* ---------------- 작업자(현재 이름) ---------------- */
-  const findActiveRep = (name) => S.reps.find((r) => r.name === name && r.active);
+  /* ---------------- 담당자(영업한 사람) 태그 목록 ---------------- */
+  // 작성자·수정자·삭제자 기록과 이력(activity_logs)은 이제 DB 트리거가 로그인한 본인 이름으로 자동 기록한다.
+  // sales_reps 는 "누가 영업을 뛰었는지" 표시하는 담당자 태그 목록이다.
   const activeReps = () => S.reps.filter((r) => r.active);
-  const workerValid = () => !!(S.rep && findActiveRep(S.rep));
-
-  function ensureWorker() {
-    if (workerValid()) return true;
-    toast(S.rep ? '비활성 상태인 담당자입니다. 작업자를 다시 선택해 주세요' : '먼저 작업자 이름을 선택해 주세요');
-    openWorkerPicker();
-    return false;
-  }
-
-  function setWorker(name) {
-    S.rep = name;
-    safeSet(WORKER_KEY, name);
-    closeSheet();
-    render();
-    toast(`현재 작업자: ${name}`);
-  }
-
-  /* ---------------- 감사 로그 기록 ---------------- */
-  async function writeLog({ action, target_type, target_id, target_name, summary, snapshot, actor }) {
-    const row = {
-      actor_name: actor || S.rep,
-      action,
-      target_type,
-      target_id: target_id ? String(target_id) : null,
-      target_name: target_name || null,
-      summary,
-      snapshot: snapshot || null,
-    };
-    if (!row.actor_name) throw new Error('작업자 이름이 없습니다');
-    return rest('/activity_logs', { method: 'POST', body: row, prefer: 'return=minimal' });
-  }
 
   /* ---------------- 스냅샷/변경 비교 ---------------- */
   const FIELD_LABELS = {
@@ -349,20 +539,12 @@
             : S.tab === 'settings'
               ? `<button class="btn-primary" data-act="add-rep">${ICON.plus}담당자</button>`
               : '';
-    const worker = `
-      <button class="worker-chip ${workerValid() ? '' : 'unset'}" data-act="pick-worker" aria-label="작업자 선택">
-        ${ICON.user}<span class="wc-k">작업자:</span><span class="wc-name">${S.rep ? esc(S.rep) : '선택'}</span>
-        <svg viewBox="0 0 24 24" style="width:12px;height:12px;flex:0 0 12px"><path d="m6 9 6 6 6-6"/></svg>
+    const me = myName();
+    const userChip = `
+      <button class="worker-chip me" data-act="go-settings" aria-label="내 계정 · 설정">
+        ${ICON.user}<span class="wc-name">${esc(me || '내 계정')}</span>
       </button>`;
-    topbar.innerHTML = `<div><h1>${esc(t.title)}</h1><span class="sub">${esc(t.sub)}</span></div><div class="topbar-actions">${worker}${action}</div>`;
-  }
-
-  function workerBannerHtml() {
-    if (workerValid()) return '';
-    const msg = S.rep
-      ? `현재 작업자 [${esc(S.rep)}] 님이 비활성 상태예요. 다른 작업자를 선택해 주세요.`
-      : '영업 담당자(작업자)를 선택하면 등록·수정·삭제 기록에 이름이 남아요. 지도·목록 보기는 이름 선택 전에도 그대로 쓸 수 있어요.';
-    return `<div class="worker-banner"><span>${msg}</span><button type="button" data-act="pick-worker">${S.rep ? '작업자 변경' : '이름 선택'}</button></div>`;
+    topbar.innerHTML = `<div><h1>${esc(t.title)}</h1><span class="sub">${esc(t.sub)}</span></div><div class="topbar-actions">${userChip}${action}</div>`;
   }
 
   /* ---------------- 지도 ---------------- */
@@ -993,7 +1175,7 @@
           <span class="act-icon">${ACTION_ICON[act] || '•'}</span>
           <div class="act-main">
             <div class="act-summary">${esc(l.summary || '')}</div>
-            <div class="act-meta">${esc(fmtDateTime(l.created_at))} · ${esc(ACTION_LABEL[act] || act)} · ${esc(TARGET_LABEL[l.target_type] || l.target_type || '')}${l.actor_name ? ` · 작업자 ${esc(l.actor_name)}` : ''}</div>
+            <div class="act-meta">${esc(fmtDateTime(l.created_at))} · ${esc(ACTION_LABEL[act] || act)} · ${esc(TARGET_LABEL[l.target_type] || l.target_type || '')}${l.actor_name ? ` · 기록자 ${esc(l.actor_name)}` : ''}</div>
           </div>
         </div>
         ${snapshotHtml(l)}
@@ -1053,14 +1235,15 @@
   }
 
   function settingsView() {
-    const cur = S.reps.find((r) => r.name === S.rep);
+    const me = S.profile || {};
+    const my = myName();
     const repRow = (r) => {
-      const isCur = r.name === S.rep;
+      const isMe = r.name === my;
       return `
         <div class="rep-row">
           <span class="avatar ${r.active ? '' : 'off'}">${ICON.user}</span>
           <button class="rep-body" data-act="edit-rep" data-id="${r.id}">
-            <span class="name">${esc(r.name)}${isCur ? ' <span class="pill b">현재 작업자</span>' : ''}${r.active ? '' : ' <span class="pill">비활성</span>'}</span>
+            <span class="name">${esc(r.name)}${isMe ? ' <span class="pill b">내 이름</span>' : ''}${r.active ? '' : ' <span class="pill">비활성</span>'}</span>
             <span class="meta">${[r.role || '영업', r.phone].filter(Boolean).map(esc).join(' · ')}</span>
           </button>
           <span class="rep-btns">
@@ -1074,10 +1257,14 @@
       : `<div class="empty"><b>등록된 담당자 없음</b>+ 담당자 버튼으로 영업하는 사람 이름을 등록하세요</div>`;
     return `
       <section class="card cw-card" style="margin-top:8px">
-        <div class="cw-label">현재 작업자 (내 이름)</div>
-        <div class="cw-name">${S.rep ? esc(S.rep) : '아직 선택 안 함'}</div>
-        <div class="cw-sub">${cur ? `${esc(cur.role || '영업')}${cur.phone ? ' · ' + esc(cur.phone) : ''}${cur.active ? '' : ' · 비활성'}` : '아래 담당자 목록에서 이름을 등록하고 선택하세요'}</div>
-        <button type="button" class="btn-primary" data-act="pick-worker">작업자 선택 / 변경</button>
+        <div class="cw-label">내 계정 (로그인)</div>
+        <div class="cw-name">${esc(me.display_name || '—')}</div>
+        <div class="cw-sub">${esc(me.email || '')}</div>
+        <div class="cw-actions">
+          <button type="button" data-act="edit-display-name">표시 이름 수정</button>
+          <button type="button" class="ghost" data-act="logout">로그아웃</button>
+        </div>
+        <div class="cw-sub" style="margin-top:10px">이 계정으로 영업처·방문 기록을 등록·수정·삭제하면 <b>${esc(me.display_name || '')}</b> 님 이름으로 자동 기록됩니다.</div>
       </section>
 
       <section class="section">
@@ -1090,8 +1277,9 @@
       <section class="section">
         <div class="info">
           <div class="settings-note">
-            · 앱 위쪽 <b>작업자</b> 배지에 지금 일하는 사람 이름이 표시됩니다.<br>
-            · 영업처·방문 기록을 <b>등록·수정·삭제</b>하면 작업자 이름으로 <b>이력</b>에 남습니다.<br>
+            · 상단의 <b>내 이름</b> 배지가 지금 로그인한 계정이에요. 눌러서 이 설정 화면으로 올 수 있습니다.<br>
+            · 영업처·방문 기록·담당자의 <b>등록·수정·삭제</b>는 <b>DB(서버) 트리거</b>가 로그인한 본인 이름으로 자동 기록해요. 앱을 조작해도 다른 이름으로 쓰거나 이력을 바꿀 수 없습니다.<br>
+            · <b>영업 담당자·영업한 사람</b> 드롭다운은 실제로 영업을 뛴 사람을 표시하는 태그예요(작성자 기록과는 별개).<br>
             · 이미 기록에 쓰인 담당자는 삭제할 수 없고 <b>비활성화</b>만 됩니다(과거 기록 보존).
           </div>
         </div>
@@ -1099,74 +1287,207 @@
     `;
   }
 
-  /* ---------------- 작업자 선택 시트 ---------------- */
-  function openWorkerPicker() {
-    const active = activeReps();
+  /* ---------------- 표시 이름 수정 시트 ---------------- */
+  function openDisplayNameForm() {
+    const cur = myName();
     const body = `
-      <p class="sheet-lead">영업처·방문 기록을 등록·수정·삭제할 때 <b>작성자 이름</b>으로 이력에 남습니다. 지금 일하는 분을 선택해 주세요.</p>
-      <div class="rep-pick-list">
-        ${
-          active.length
-            ? active
-                .map(
-                  (r) => `<button type="button" class="rep-pick ${r.name === S.rep ? 'on' : ''}" data-act="set-worker" data-name="${esc(r.name)}">
-                    <span class="rp-avatar">${esc(String(r.name || '?').slice(0, 1))}</span>
-                    <span class="rp-main"><b>${esc(r.name)}</b><span>${[r.role || '영업', r.phone].filter(Boolean).map(esc).join(' · ')}</span></span>
-                    ${r.name === S.rep ? '<span class="pill b">현재</span>' : ''}
-                  </button>`
-                )
-                .join('')
-            : `<div class="empty"><b>등록된 담당자가 없어요</b>아래에 이름을 먼저 등록해 주세요</div>`
-        }
-      </div>
-      <form id="quickRepForm" class="quick-rep">
-        <label>새 담당자 이름으로 바로 시작</label>
-        <div class="field-row">
-          <input name="name" placeholder="이름 (예: 김대연)" required>
-          <input name="phone" placeholder="연락처 (선택)">
-        </div>
-        <button type="submit" class="btn-secondary">이 이름으로 등록하고 작업자로 선택</button>
-      </form>
-    `;
+      <form id="dnForm">
+        ${fieldHtml({ label: '표시 이름 (이력에 기록되는 내 이름)', name: 'display_name', value: cur, required: true, placeholder: '예) 김대연' })}
+        <div class="hint" style="padding:4px 2px 8px">이 이름으로 영업처·방문 기록의 작성자·수정자와 이력이 기록돼요. 다른 사람이 이미 쓰는 이름으로는 바꿀 수 없어요.</div>
+      </form>`;
     openSheet({
-      title: '작업자 선택',
+      title: '표시 이름 수정',
       body,
+      foot: `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">취소</button><button class="btn-primary" type="submit" form="dnForm">저장</button></div>`,
       onMount: (wrap) => {
-        const form = wrap.querySelector('#quickRepForm');
-        form.addEventListener('submit', async (e) => {
+        wrap.querySelector('#dnForm').addEventListener('submit', async (e) => {
           e.preventDefault();
-          const fd = new FormData(form);
-          const name = (fd.get('name') || '').trim();
-          const phone = (fd.get('phone') || '').trim() || null;
+          const name = String(new FormData(e.target).get('display_name') || '').trim();
           if (!name) return toast('이름을 입력해 주세요');
-          const exists = S.reps.find((r) => r.name === name);
-          if (exists) {
-            if (!exists.active) return toast('비활성화된 담당자입니다. 설정에서 재활성화해 주세요');
-            return setWorker(exists.name);
-          }
+          if (name === cur) { closeSheet(); return; }
           try {
-            const created = await insertRow('sales_reps', { name, phone, role: '영업', active: true });
-            try {
-              await writeLog({
-                action: 'create',
-                target_type: 'sales_rep',
-                target_id: created && created.id,
-                target_name: name,
-                summary: `${name} 님이 담당자 [${name}] 님을 등록했습니다.`,
-                snapshot: { after: { name, role: '영업', phone: phone || '', active: true } },
-                actor: name,
-              });
-            } catch (le) {
-              toast('담당자 등록은 됐지만 이력 기록 실패: ' + le.message);
-            }
-            await loadAll();
-            setWorker(name);
+            await rest(`/profiles?id=eq.${enc(S.auth.user_id)}`, { method: 'PATCH', body: { display_name: name } });
           } catch (err) {
-            toast('등록 실패: ' + err.message);
+            const m = String(err.message || '');
+            if (m.includes('23505') || m.includes('duplicate key')) return toast('이미 다른 사람이 쓰는 이름이에요. 다른 이름으로 해 주세요');
+            return toast('저장 실패: ' + m);
           }
+          try { await fetchProfile(); } catch (_) {}
+          await loadAll();
+          closeSheet();
+          render();
+          toast('표시 이름을 바꿨어요');
         });
       },
     });
+  }
+
+  /* ---------------- 로그인 / 회원가입 화면 ---------------- */
+  function authBrandHtml() {
+    return `
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">🌱</div>
+        <h1>${esc(APP_TITLE)}</h1>
+        <p>영업처 · 지도 · 방문 · 이력</p>
+      </div>`;
+  }
+
+  function authNotesHtml() {
+    return `
+      <div class="auth-notes">
+        <div class="auth-note"><b>🔒 비밀번호는 안전하게</b>비밀번호는 Supabase 서버에 암호화되어 저장되며, 다른 사람은 볼 수 없어요.</div>
+        <div class="auth-note"><b>📝 기록은 내 이름으로</b>이 앱의 모든 작성·수정·삭제는 로그인한 본인 이름으로 자동 기록됩니다.</div>
+        <div class="auth-note"><b>✉️ 처음 가입하면</b>입력한 이메일로 확인 링크가 발송돼요. 메일함에서 확인 링크를 누른 뒤 로그인해 주세요.</div>
+      </div>`;
+  }
+
+  function authCardHtml() {
+    const notice = S.authNotice ? `<div class="auth-msg ok">${esc(S.authNotice)}</div>` : '';
+    const error = S.authError ? `<div class="auth-msg err" role="alert">${esc(S.authError)}</div>` : '';
+    const busy = S.authBusy;
+    if (S.authMode === 'signup') {
+      return `
+        ${authBrandHtml()}
+        <div class="auth-card">
+          <h2>회원가입</h2>
+          ${notice}${error}
+          <form id="signupForm" novalidate>
+            <div class="field">
+              <label for="suName">이름 (실명 또는 닉네임)</label>
+              <input id="suName" name="display_name" type="text" maxlength="20" autocomplete="name" placeholder="예) 김대연" required>
+            </div>
+            <div class="field">
+              <label for="suEmail">이메일</label>
+              <input id="suEmail" name="email" type="email" inputmode="email" autocomplete="email" placeholder="name@example.com" value="${esc(S.prefillEmail || '')}" required>
+            </div>
+            <div class="field">
+              <label for="suPw">비밀번호 (6자 이상)</label>
+              <input id="suPw" name="password" type="password" autocomplete="new-password" placeholder="6자 이상" minlength="6" required>
+            </div>
+            <div class="field">
+              <label for="suPw2">비밀번호 확인</label>
+              <input id="suPw2" name="password2" type="password" autocomplete="new-password" placeholder="한 번 더 입력" minlength="6" required>
+            </div>
+            <button type="submit" class="btn-primary auth-submit" ${busy ? 'disabled' : ''}>${busy ? '가입하는 중...' : '가입하기'}</button>
+          </form>
+          <div class="auth-switch">이미 가입하셨나요? <button type="button" data-act="auth-mode" data-mode="login">로그인</button></div>
+        </div>
+        ${authNotesHtml()}`;
+    }
+    return `
+      ${authBrandHtml()}
+      <div class="auth-card">
+        <h2>로그인</h2>
+        ${notice}${error}
+        <form id="loginForm" novalidate>
+          <div class="field">
+            <label for="loginEmail">이메일</label>
+            <input id="loginEmail" name="email" type="email" inputmode="email" autocomplete="username" placeholder="name@example.com" value="${esc(S.prefillEmail || '')}" required>
+          </div>
+          <div class="field">
+            <label for="loginPw">비밀번호</label>
+            <input id="loginPw" name="password" type="password" autocomplete="current-password" placeholder="비밀번호" required>
+          </div>
+          <button type="submit" class="btn-primary auth-submit" ${busy ? 'disabled' : ''}>${busy ? '로그인 중...' : '로그인'}</button>
+        </form>
+        <div class="auth-switch">처음이신가요? <button type="button" data-act="auth-mode" data-mode="signup">회원가입</button></div>
+      </div>
+      ${authNotesHtml()}`;
+  }
+
+  function renderAuth() {
+    document.body.classList.add('logged-out');
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+    topbar.innerHTML = `<div><h1>${esc(APP_TITLE)}</h1><span class="sub">로그인 후 사용할 수 있어요</span></div>`;
+    view.innerHTML = `<section class="auth-wrap">${authCardHtml()}</section>`;
+    bindAuthForms();
+    window.scrollTo(0, 0);
+  }
+
+  function bindAuthForms() {
+    const loginForm = $('#loginForm');
+    if (loginForm) {
+      loginForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (S.authBusy) return;
+        const fd = new FormData(loginForm);
+        const email = String(fd.get('email') || '').trim();
+        const password = String(fd.get('password') || '');
+        S.prefillEmail = email;
+        if (!email || !email.includes('@')) { S.authError = '이메일 주소를 입력해 주세요.'; S.authNotice = ''; renderAuth(); return; }
+        if (!password) { S.authError = '비밀번호를 입력해 주세요.'; S.authNotice = ''; renderAuth(); return; }
+        S.authBusy = true;
+        S.authError = '';
+        S.authNotice = '';
+        renderAuth();
+        try {
+          await doSignIn(email, password);
+          await afterLogin();
+          S.authBusy = false;
+          S.prefillEmail = '';
+          document.body.classList.remove('logged-out');
+          render();
+          window.scrollTo(0, 0);
+        } catch (err) {
+          if (S.auth) { authStore.clear(); S.auth = null; S.profile = null; }
+          S.authBusy = false;
+          S.authError = err.message || '로그인하지 못했어요.';
+          renderAuth();
+        }
+      });
+    }
+
+    const signupForm = $('#signupForm');
+    if (signupForm) {
+      signupForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (S.authBusy) return;
+        const fd = new FormData(signupForm);
+        const name = String(fd.get('display_name') || '').trim();
+        const email = String(fd.get('email') || '').trim();
+        const pw = String(fd.get('password') || '');
+        const pw2 = String(fd.get('password2') || '');
+        S.prefillEmail = email;
+        let msg = '';
+        if (!name) msg = '이름을 입력해 주세요.';
+        else if (name.length > 20) msg = '이름은 20자 이내로 입력해 주세요.';
+        else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) msg = '이메일 주소 형식을 확인해 주세요.';
+        else if (pw.length < 6) msg = '비밀번호는 6자 이상으로 정해 주세요.';
+        else if (pw !== pw2) msg = '비밀번호와 비밀번호 확인이 서로 달라요.';
+        if (msg) { S.authError = msg; S.authNotice = ''; renderAuth(); return; }
+        S.authBusy = true;
+        S.authError = '';
+        S.authNotice = '';
+        renderAuth();
+        try {
+          const r = await doSignUp(name, email, pw);
+          if (r.loggedIn) {
+            await afterLogin();
+            S.authBusy = false;
+            S.prefillEmail = '';
+            document.body.classList.remove('logged-out');
+            render();
+            window.scrollTo(0, 0);
+            return;
+          }
+          S.authBusy = false;
+          S.authMode = 'login';
+          if (r.already) {
+            S.authError = '이 이메일은 이미 가입되어 있어요(또는 확인 메일이 발송되지 않았어요). 아래에서 로그인해 보시고, 비밀번호가 기억나지 않으면 알려 주세요.';
+            S.authNotice = '';
+          } else {
+            S.authError = '';
+            S.authNotice = `가입 확인 이메일을 ${email}(으)로 보냈어요. 메일함에서 확인 링크를 누른 뒤 아래에서 로그인해 주세요. (스팸함도 확인해 보세요)`;
+          }
+          renderAuth();
+        } catch (err) {
+          if (S.auth) { authStore.clear(); S.auth = null; S.profile = null; }
+          S.authBusy = false;
+          S.authError = err.message || '가입하지 못했어요.';
+          renderAuth();
+        }
+      });
+    }
   }
 
   /* ---------------- 담당자 등록/수정 시트 ---------------- */
@@ -1195,7 +1516,6 @@
       onMount: (wrap) => {
         wrap.querySelector('#repForm').addEventListener('submit', async (e) => {
           e.preventDefault();
-          if (!ensureWorker()) return;
           const fd = new FormData(e.target);
           const name = (fd.get('name') || '').trim();
           const role = fd.get('role') || '영업';
@@ -1210,37 +1530,27 @@
             const after = { name, role, phone: phone || '', active };
             const changes = diffFields(before, after, ['name', 'role', 'phone', 'active']);
             if (!changes.length) { closeSheet(); toast('변경된 내용이 없어요'); return; }
-            let logErr = '';
             try {
               await patchRep(id, { name, role, phone, active });
             } catch (err) {
               toast('저장 실패: ' + err.message);
               return;
             }
-            try {
-              await writeLog({ action: 'update', target_type: 'sales_rep', target_id: id, target_name: name, summary: `${S.rep} 님이 담당자 [${name}] 정보를 수정했습니다.`, snapshot: { before, after, changes } });
-            } catch (le) { logErr = le.message; }
-            if (r && r.name !== name && S.rep === r.name) { S.rep = name; safeSet(WORKER_KEY, name); }
             await loadAll();
             closeSheet();
             render();
-            toast(logErr ? `수정 완료 · 이력 기록 실패: ${logErr}` : '담당자 정보를 수정했어요');
+            toast('담당자 정보를 수정했어요');
           } else {
-            let created;
             try {
-              created = await insertRow('sales_reps', { name, role, phone, active });
+              await insertRow('sales_reps', { name, role, phone, active });
             } catch (err) {
               toast('등록 실패: ' + err.message);
               return;
             }
-            let logErr = '';
-            try {
-              await writeLog({ action: 'create', target_type: 'sales_rep', target_id: created && created.id, target_name: name, summary: `${S.rep} 님이 담당자 [${name}] 님을 등록했습니다.`, snapshot: { after: { name, role, phone: phone || '', active } } });
-            } catch (le) { logErr = le.message; }
             await loadAll();
             closeSheet();
             render();
-            toast(logErr ? `등록 완료 · 이력 기록 실패: ${logErr}` : `${name} 님을 담당자로 등록했어요`);
+            toast(`${name} 님을 담당자로 등록했어요`);
           }
         });
       },
@@ -1249,6 +1559,7 @@
 
   /* ---------------- 탭 렌더 ---------------- */
   function render() {
+    if (!S.auth || !S.profile) return;
     renderTopbar();
     const html =
       S.tab === 'map'
@@ -1260,7 +1571,7 @@
             : S.tab === 'history'
               ? historyView()
               : settingsView();
-    view.innerHTML = workerBannerHtml() + html;
+    view.innerHTML = html;
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === S.tab));
 
     const q = $('#q');
@@ -1489,11 +1800,12 @@
   function openAccountForm(id, prefill = null) {
     const a = id ? S.accounts.find((x) => x.id === id) : null;
     const v = a || prefill || {};
+    const my = myName();
     const repOpts =
       `<option value="">미지정</option>` +
       (() => {
         const names = activeReps().map((r) => r.name);
-        const cur = v.rep_name || (!id ? S.rep || '' : '');
+        const cur = v.rep_name || (!id && S.reps.some((r) => r.active && r.name === my) ? my : '');
         if (cur && !names.includes(cur)) names.push(cur);
         return names.map((n) => `<option value="${esc(n)}" ${cur === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
       })();
@@ -1503,7 +1815,7 @@
         ${fieldHtml({ label: '업체명', name: 'name', value: v.name || '', required: true, placeholder: '예) 우리마트 본점' })}
         <div class="field-row">
           ${fieldHtml({ label: '영업 상태', name: 'status', type: 'select', value: normStatus(v.status), options: statusOpts })}
-          ${fieldHtml({ label: '영업 담당자', name: 'rep_name', type: 'select', value: v.rep_name || (!id ? S.rep || '' : ''), options: repOpts })}
+          ${fieldHtml({ label: '영업 담당자', name: 'rep_name', type: 'select', value: v.rep_name || (!id && S.reps.some((r) => r.active && r.name === my) ? my : ''), options: repOpts })}
         </div>
         <div class="field-row">
           ${fieldHtml({ label: '지역', name: 'region', value: v.region || '', placeholder: '예) 도마동' })}
@@ -1541,7 +1853,6 @@
       onMount: (wrap) => {
         wrap.querySelector('#accountForm').addEventListener('submit', async (e) => {
           e.preventDefault();
-          if (!ensureWorker()) return;
           const fd = new FormData(e.target);
           const name = (fd.get('name') || '').trim();
           if (!name) return toast('업체명을 입력해 주세요');
@@ -1577,8 +1888,6 @@
             next_contact_date: fd.get('next_contact_date') || null,
             total_sales_note: packAccountNote(fd.get('total_sales_note'), fd.get('biz_no'), coords),
           };
-          const nowIso = new Date().toISOString();
-          let logErr = '';
           try {
             if (id) {
               const before = pickFields(v, ACCOUNT_FIELDS);
@@ -1589,20 +1898,14 @@
                 toast('변경된 내용이 없어요');
                 return;
               }
-              await patchAccount(id, { ...row, updated_by: S.rep, updated_at: nowIso });
-              try {
-                await writeLog({ action: 'update', target_type: 'account', target_id: id, target_name: row.name, summary: `${S.rep} 님이 [${row.name}] 영업처를 수정했습니다.`, snapshot: { before, after, changes } });
-              } catch (le) { logErr = le.message; }
+              await patchAccount(id, row);
             } else {
-              const created = await insertRow('accounts', { ...row, created_by: S.rep, updated_at: nowIso });
-              try {
-                await writeLog({ action: 'create', target_type: 'account', target_id: created && created.id, target_name: row.name, summary: `${S.rep} 님이 [${row.name}] 영업처를 등록했습니다.`, snapshot: { after: pickFields(row, ACCOUNT_FIELDS) } });
-              } catch (le) { logErr = le.message; }
+              await insertRow('accounts', row);
             }
             await loadAll();
             closeSheet();
             render();
-            toast(logErr ? `저장 완료 · 이력 기록 실패: ${logErr}` : id ? '수정했어요' : '영업처를 등록했어요');
+            toast(id ? '수정했어요' : '영업처를 등록했어요');
           } catch (err) {
             toast('저장 실패: ' + err.message);
           }
@@ -1706,7 +2009,8 @@
     const l = id ? S.logs.find((x) => x.id === id) : null;
     const v = l || {};
     const accId = accountId || v.account_id || '';
-    const curRep = v.rep_name || S.rep || '';
+    const my = myName();
+    const curRep = v.rep_name || (S.reps.some((r) => r.active && r.name === my) ? my : '');
     const repOpts = (() => {
       const names = activeReps().map((r) => r.name);
       if (curRep && !names.includes(curRep)) names.unshift(curRep);
@@ -1735,7 +2039,6 @@
         bindAccountPicker(wrap);
         wrap.querySelector('#visitForm').addEventListener('submit', async (e) => {
           e.preventDefault();
-          if (!ensureWorker()) return;
           const fd = new FormData(e.target);
           const aid = fd.get('account_id') || null;
           const acc = S.accounts.find((x) => x.id === aid);
@@ -1749,9 +2052,6 @@
             process_status: fd.get('process_status') || null,
             content: fd.get('content') || null,
           };
-          const nowIso = new Date().toISOString();
-          const tname = row.account_name || row.title || '방문 기록';
-          let logErr = '';
           try {
             if (id) {
               const before = pickFields(v, LOG_FIELDS);
@@ -1762,35 +2062,17 @@
                 toast('변경된 내용이 없어요');
                 return;
               }
-              await patchLog(id, { ...row, updated_by: S.rep, updated_at: nowIso });
-              if (changes.length) {
-                try {
-                  await writeLog({ action: 'update', target_type: 'visit_log', target_id: id, target_name: tname, summary: `${S.rep} 님이 [${tname}] 방문 기록을 수정했습니다.`, snapshot: { before, after, changes } });
-                } catch (le) { logErr = le.message; }
-              }
+              await patchLog(id, row);
             } else {
-              const created = await insertRow('visit_logs', { ...row, created_by: S.rep, updated_at: nowIso });
-              try {
-                await writeLog({ action: 'create', target_type: 'visit_log', target_id: created && created.id, target_name: tname, summary: `${S.rep} 님이 [${tname}] 방문 기록을 등록했습니다.`, snapshot: { after: pickFields(row, LOG_FIELDS) } });
-              } catch (le) { logErr = le.message; }
+              await insertRow('visit_logs', row);
             }
             if (fd.get('sync_visit') && aid && row.visit_date) {
-              try {
-                await patchAccount(aid, { last_visit_date: row.visit_date, updated_by: S.rep, updated_at: nowIso });
-                await writeLog({
-                  action: 'update',
-                  target_type: 'account',
-                  target_id: aid,
-                  target_name: acc ? acc.name : '영업처',
-                  summary: `${S.rep} 님이 [${acc ? acc.name : '영업처'}] 영업처 마지막 방문일을 ${row.visit_date}(으)로 바꿨습니다.`,
-                  snapshot: { before: { last_visit_date: (acc && acc.last_visit_date) || '' }, after: { last_visit_date: row.visit_date }, changes: [{ field: 'last_visit_date', label: '마지막 방문일', before: (acc && acc.last_visit_date) || '', after: row.visit_date }] },
-                });
-              } catch (le2) { logErr = logErr || le2.message; }
+              await patchAccount(aid, { last_visit_date: row.visit_date });
             }
             await loadAll();
             closeSheet();
             render();
-            toast(logErr ? `저장 완료 · 이력 기록 실패: ${logErr}` : '기록을 저장했어요');
+            toast('기록을 저장했어요');
           } catch (err) {
             toast('저장 실패: ' + err.message);
           }
@@ -1800,18 +2082,11 @@
   }
 
   /* ---------------- 이벤트 ---------------- */
-  // 폼 열기(add-*/edit-*)는 작업자 선택 전에도 볼 수 있고, 실제 저장(제출) 시점의
-  // 각 폼 핸들러에서 ensureWorker() 로 막는다. 아래는 즉시 실행되는 쓰기 동작만.
-  const WRITE_ACTS = new Set([
-    'delete-account', 'del-visit', 'cycle-status', 'toggle-rep', 'del-rep',
-  ]);
-
   document.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
     const id = btn.dataset.id;
-    if (WRITE_ACTS.has(act) && !ensureWorker()) return;
 
     switch (act) {
       case 'tab': {
@@ -1826,15 +2101,24 @@
       case 'detail':
         if (id) openDetail(id);
         break;
-      case 'pick-worker':
-        openWorkerPicker();
+      case 'go-settings':
+        closeSheet();
+        S.tab = 'settings';
+        render();
+        window.scrollTo(0, 0);
         break;
-      case 'set-worker': {
-        const nm = btn.dataset.name;
-        if (nm && findActiveRep(nm)) setWorker(nm);
-        else toast('선택할 수 없는 담당자입니다');
+      case 'logout':
+        if (confirm('로그아웃할까요?')) await doSignOut();
         break;
-      }
+      case 'edit-display-name':
+        openDisplayNameForm();
+        break;
+      case 'auth-mode':
+        S.authMode = btn.dataset.mode === 'signup' ? 'signup' : 'login';
+        S.authError = '';
+        S.authNotice = '';
+        renderAuth();
+        break;
       case 'add-account':
         openAccountForm(null);
         break;
@@ -1858,24 +2142,10 @@
       case 'delete-account': {
         const acc = S.accounts.find((a) => a.id === id);
         if (!acc) break;
-        if (!ensureWorker()) break;
         const rel = S.logs.filter((l) => l.account_id === id);
         const n = rel.length;
-        const msg = `현재 작업자 [${S.rep}] 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n"${acc.name}" 영업처를 삭제합니다.${n ? `\n방문 기록 ${n}건도 함께 삭제됩니다.` : ''}`;
+        const msg = `로그인한 [${myName()}] 님 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n"${acc.name}" 영업처를 삭제합니다.${n ? `\n방문 기록 ${n}건도 함께 삭제됩니다.` : ''}`;
         if (!confirm(msg)) break;
-        try {
-          await writeLog({
-            action: 'delete',
-            target_type: 'account',
-            target_id: id,
-            target_name: acc.name,
-            summary: `${S.rep} 님이 [${acc.name}] 영업처를 삭제했습니다.${n ? ` (방문 기록 ${n}건 함께 삭제)` : ''}`,
-            snapshot: { record: { ...acc }, related_visit_logs: rel },
-          });
-        } catch (le) {
-          toast('이력 기록에 실패해 삭제하지 않았어요: ' + le.message);
-          break;
-        }
         try {
           await deleteRow('accounts', id);
           await loadAll();
@@ -1883,7 +2153,7 @@
           render();
           toast('삭제했어요');
         } catch (err) {
-          toast('삭제 실패(이력에는 삭제 시도가 기록됨): ' + err.message);
+          toast('삭제 실패: ' + err.message);
         }
         break;
       }
@@ -1896,22 +2166,8 @@
       case 'del-visit': {
         const l = S.logs.find((x) => x.id === id);
         if (!l) break;
-        if (!ensureWorker()) break;
         const nm = l.account_name || l.title || '방문 기록';
-        if (!confirm(`현재 작업자 [${S.rep}] 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n${l.visit_date || ''} "${nm}" 방문 기록을 삭제합니다.`)) break;
-        try {
-          await writeLog({
-            action: 'delete',
-            target_type: 'visit_log',
-            target_id: id,
-            target_name: nm,
-            summary: `${S.rep} 님이 [${nm}] 방문 기록을 삭제했습니다.`,
-            snapshot: { record: { ...l } },
-          });
-        } catch (le) {
-          toast('이력 기록에 실패해 삭제하지 않았어요: ' + le.message);
-          break;
-        }
+        if (!confirm(`로그인한 [${myName()}] 님 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n${l.visit_date || ''} "${nm}" 방문 기록을 삭제합니다.`)) break;
         const prev = S.detailId;
         try {
           await deleteRow('visit_logs', id);
@@ -1921,7 +2177,7 @@
           else closeSheet();
           toast('삭제했어요');
         } catch (err) {
-          toast('삭제 실패(이력에는 삭제 시도가 기록됨): ' + err.message);
+          toast('삭제 실패: ' + err.message);
         }
         break;
       }
@@ -1931,20 +2187,8 @@
         const order = ['접수', '완료', '취소'];
         const cur = order.indexOf(l.process_status || '접수');
         const next = order[(cur + 1) % order.length];
-        const nowIso = new Date().toISOString();
-        const nm = l.account_name || l.title || '방문 기록';
         try {
-          await patchLog(id, { process_status: next, updated_by: S.rep, updated_at: nowIso });
-          try {
-            await writeLog({
-              action: 'update',
-              target_type: 'visit_log',
-              target_id: id,
-              target_name: nm,
-              summary: `${S.rep} 님이 [${nm}] 방문 기록의 처리 상태를 '${next}'(으)로 바꿨습니다.`,
-              snapshot: { before: { process_status: l.process_status || '' }, after: { process_status: next }, changes: [{ field: 'process_status', label: '처리 상태', before: l.process_status || '', after: next }] },
-            });
-          } catch (le) { toast('변경했지만 이력 기록 실패: ' + le.message); }
+          await patchLog(id, { process_status: next });
           await loadAll();
           render();
           toast(`처리 상태 · ${next}`);
@@ -1962,21 +2206,9 @@
       case 'toggle-rep': {
         const r = S.reps.find((x) => x.id === id);
         if (!r) break;
-        const before = { active: r.active !== false };
         const next = !(r.active !== false);
-        const after = { active: next };
         try {
           await patchRep(id, { active: next });
-          try {
-            await writeLog({
-              action: 'update',
-              target_type: 'sales_rep',
-              target_id: id,
-              target_name: r.name,
-              summary: `${S.rep} 님이 담당자 [${r.name}] 님을 ${next ? '재활성화' : '비활성화'}했습니다.`,
-              snapshot: { before, after, changes: [{ field: 'active', label: '사용 여부', before: next ? '비활성' : '활성', after: next ? '활성' : '비활성' }] },
-            });
-          } catch (le) { toast('변경했지만 이력 기록 실패: ' + le.message); }
           await loadAll();
           render();
           toast(`${r.name} 님을 ${next ? '재활성화' : '비활성화'}했어요`);
@@ -1988,35 +2220,20 @@
       case 'del-rep': {
         const r = S.reps.find((x) => x.id === id);
         if (!r) break;
-        if (!ensureWorker()) break;
         const used = repUsage(r.name);
         if (used.total) {
           toast('기록에 쓰인 담당자는 삭제할 수 없어요. 비활성화를 이용하세요');
           break;
         }
-        if (!confirm(`현재 작업자 [${S.rep}] 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n담당자 "${r.name}" 님을 삭제합니다.`)) break;
-        try {
-          await writeLog({
-            action: 'delete',
-            target_type: 'sales_rep',
-            target_id: id,
-            target_name: r.name,
-            summary: `${S.rep} 님이 담당자 [${r.name}] 님을 삭제했습니다.`,
-            snapshot: { record: { ...r } },
-          });
-        } catch (le) {
-          toast('이력 기록에 실패해 삭제하지 않았어요: ' + le.message);
-          break;
-        }
+        if (!confirm(`로그인한 [${myName()}] 님 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n담당자 "${r.name}" 님을 삭제합니다.`)) break;
         try {
           await deleteRow('sales_reps', id);
-          if (S.rep === r.name) { S.rep = ''; safeSet(WORKER_KEY, ''); }
           await loadAll();
           closeSheet();
           render();
           toast('삭제했어요');
         } catch (err) {
-          toast('삭제 실패(이력에는 삭제 시도가 기록됨): ' + err.message);
+          toast('삭제 실패: ' + err.message);
         }
         break;
       }
@@ -2116,11 +2333,30 @@
       view.innerHTML = `<div class="empty" style="margin-top:60px"><b>설정(config.js)에 Supabase 연결 정보가 아직 없습니다</b>config.js의 SUPABASE_URL과 SUPABASE_ANON_KEY를 새 Supabase 프로젝트 값으로 채워 주세요.</div>`;
       return;
     }
+
+    // 이메일 확인 링크 등으로 돌아온 주소(#access_token=...)면 세션으로 받아들임
+    pickHashSession();
+    if (!S.auth) S.auth = authStore.load();
+    if (S.auth) {
+      try {
+        const ok = await ensureAccessToken();
+        if (ok === false) { authStore.clear(); S.auth = null; }
+      } catch (_) { /* 네트워크 문제면 저장된 세션으로 한 번 더 시도한다 */ }
+    }
+    if (!S.auth) {
+      renderAuth();
+      return;
+    }
+
     try {
-      await loadAll();
+      await afterLogin();
+      document.body.classList.remove('logged-out');
       render();
     } catch (err) {
-      view.innerHTML = `<div class="empty" style="margin-top:60px"><b>데이터를 불러오지 못했어요</b>${esc(err.message)}</div>`;
+      if (!S.auth) return; // 세션 만료 → rest() 안에서 renderAuth() 처리
+      document.body.classList.remove('logged-out');
+      topbar.innerHTML = `<div><h1>${esc(APP_TITLE)}</h1><span class="sub">${esc(S.profile ? S.profile.display_name : '')}</span></div>`;
+      view.innerHTML = `<div class="empty" style="margin-top:60px"><b>데이터를 불러오지 못했어요</b>${esc(err.message)}<div style="margin-top:14px;display:flex;justify-content:center"><button class="btn-secondary" data-act="logout">로그아웃</button></div></div>`;
     }
   }
   boot();
