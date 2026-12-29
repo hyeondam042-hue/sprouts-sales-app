@@ -1,4 +1,4 @@
-/* 숙주·콩나물 영업관리 앱 v3 · Supabase Auth(이메일+비밀번호) 로그인 + Supabase REST 직접 연동
+/* 숙주·콩나물 영업관리 앱 v4 · Supabase Auth(이메일+비밀번호) 로그인 + Supabase REST 직접 연동 + 업체명→지도(prospects.json) 색인 자동완성
  *  - 로그인한 계정으로만 지도·영업처·방문·이력·설정 사용 (비로그인 접근은 DB에서도 차단)
  *  - 작성자·수정자·삭제자와 이력(activity_logs)은 DB 트리거가 로그인한 본인 이름으로 자동 기록
  *  - 로그인 세션은 자동 갱신되어 한 번 로그인하면 폰·PC에서 유지
@@ -1713,6 +1713,344 @@
     return `<div class="field"><label for="${id}">${esc(label)}${required ? ' *' : ''}</label>${input}${hint ? `<div class="hint">${esc(hint)}</div>` : ''}</div>`;
   };
 
+  /* ============================================================
+   * v4: 업체명 → 지도(prospects.json) 색인 자동완성
+   *  - 영업처 등록/수정 폼의 '업체명'에 입력하면 지도 데이터에서 후보를 찾아 드롭다운으로 보여 주고,
+   *    후보를 누르면 업체명·업종·지역·주소·전화번호·좌표를 채운다.
+   *  - 입력할 때 폼 전체를 다시 그리지 않고 드롭다운 영역만 갱신한다(한글 IME 안전).
+   *  - DOM과 무관한 순수 함수(match/score/suggestHtml)는 window.SPROUTS_PROSPECT_INDEX로도 노출한다.
+   * ============================================================ */
+  const ProspectIndex = (() => {
+    const PUNCT_RE = /[\s()\[\]{}·\-_,./\\'"~!?@#$%^&*+=|;:<>]/g;
+    const IND_COLOR = {
+      '개인마트·식자재마트': '#7C3AED',
+      '야채·청과·시장': '#10B981',
+      '정육점': '#EF4444',
+      '반찬·두부·기타': '#EC4899',
+    };
+    const COORD_LOCAL_RE = /\[좌표:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]/;
+    const escHtml = (s) =>
+      String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const norm = (s) => String(s == null ? '' : s).toLowerCase().replace(PUNCT_RE, '');
+    const stripDong = (t) => (t.length > 1 && /[동가구]$/.test(t) ? t.slice(0, -1) : t);
+    const isSubseq = (needle, hay) => {
+      let i = 0;
+      for (let j = 0; j < hay.length && i < needle.length; j++) {
+        if (hay[j] === needle[i]) i++;
+      }
+      return i === needle.length;
+    };
+    const coordsOf = (a) => {
+      const m = String((a && a.total_sales_note) || '').match(COORD_LOCAL_RE);
+      if (!m) return null;
+      const lat = Number(m[1]);
+      const lng = Number(m[2]);
+      return Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+    };
+    function tokenIn(t, f) {
+      if (!t) return false;
+      if (f.includes(t)) return true;
+      const b = stripDong(t);
+      return b !== t && b.length >= 2 && f.includes(b);
+    }
+    // 점수 우선순위: ① 상호명 완전/앞부분 일치 ② 상호명 포함 ③ 동네명+상호 일부 ④ 주소·동 일치
+    function score(p, rawQ) {
+      const q = norm(rawQ);
+      if (!q || !p) return 0;
+      const tokens = String(rawQ == null ? '' : rawQ).trim().split(/\s+/).map(norm).filter(Boolean);
+      if (!tokens.length) return 0;
+      const nm = norm(p.name);
+      const rg = norm(p.region);
+      const gu = norm(p.gu);
+      const ad = norm(p.address);
+      const fields = [nm, rg, gu, ad];
+      for (const t of tokens) {
+        if (!fields.some((f) => tokenIn(t, f))) {
+          if (tokens.length === 1 && q.length >= 2 && isSubseq(q, nm)) {
+            return 200 + Math.round((80 * q.length) / Math.max(nm.length, q.length));
+          }
+          return 0;
+        }
+      }
+      if (nm === q) return 10000;
+      if (nm.startsWith(q)) return 8000 - Math.min(600, (nm.length - q.length) * 10);
+      if (nm.includes(q)) return 6000 - Math.min(400, nm.indexOf(q) * 15) - Math.min(300, (nm.length - q.length) * 5);
+      const nameTokens = tokens.filter((t) => tokenIn(t, nm));
+      if (nameTokens.length === tokens.length) {
+        return 5000 - Math.min(400, Math.max(0, nm.length - q.length) * 5);
+      }
+      if (nameTokens.length > 0) {
+        return 4500 + nameTokens.length * 50 - Math.min(300, Math.max(0, nm.length - q.length) * 5);
+      }
+      if (rg === q || rg.startsWith(q)) return 2400 - Math.min(300, Math.max(0, rg.length - q.length) * 10);
+      if (rg.includes(q)) return 2200;
+      if (gu === q || gu.startsWith(q)) return 2100;
+      if (gu.includes(q)) return 2000;
+      if (ad.includes(q)) return 1200 - Math.min(400, ad.indexOf(q) * 5);
+      return 1000;
+    }
+    function match(prospects, rawQ, limit) {
+      const q = norm(rawQ);
+      if (!q || !Array.isArray(prospects) || !prospects.length) return [];
+      const out = [];
+      for (let i = 0; i < prospects.length; i++) {
+        const p = prospects[i];
+        const s = score(p, rawQ);
+        if (s > 0) out.push({ p, i, score: s });
+      }
+      out.sort((x, y) => {
+        if (y.score !== x.score) return y.score - x.score;
+        const xn = String(x.p.name || '');
+        const yn = String(y.p.name || '');
+        if (xn.length !== yn.length) return xn.length - yn.length;
+        return xn.localeCompare(yn, 'ko');
+      });
+      return out.slice(0, limit || 8);
+    }
+    function isRegistered(p, accounts) {
+      if (!p || !Array.isArray(accounts) || !accounts.length) return false;
+      const pn = norm(p.name);
+      const pa = norm(p.address);
+      for (let i = 0; i < accounts.length; i++) {
+        const a = accounts[i];
+        if (!a || norm(a.name) !== pn) continue;
+        if (!pa || !norm(a.address)) return true;
+        if (norm(a.address) === pa) return true;
+        const c = coordsOf(a);
+        if (c && Math.abs(c.lat - p.lat) < 0.0004 && Math.abs(c.lng - p.lng) < 0.0004) return true;
+      }
+      return false;
+    }
+    function suggestHtml(items, query, accounts, activeIndex) {
+      const q = String(query == null ? '' : query).trim();
+      const list = Array.isArray(items) ? items : [];
+      const rows = list
+        .map((it, idx) => {
+          const p = it && it.p ? it.p : it;
+          if (!p) return '';
+          const color = IND_COLOR[p.industry] || '#6B7280';
+          const reg = isRegistered(p, accounts);
+          const area = [p.gu, p.region].filter(Boolean).join(' ');
+          const addr = p.address || '';
+          return `<button type="button" class="ac-item${idx === activeIndex ? ' on' : ''}" data-ac-idx="${idx}" tabindex="-1">
+            <span class="ac-item-top"><b class="ac-name">${escHtml(p.name)}</b><span class="ac-ind" style="color:${color};background:${color}1f">${escHtml(p.industry || '업종')}</span>${reg ? '<span class="ac-reg">이미 등록됨</span>' : ''}</span>
+            <span class="ac-meta">${escHtml([area, addr].filter(Boolean).join(' · '))}</span>
+            ${p.phone ? `<span class="ac-meta ac-phone">☎ ${escHtml(p.phone)}</span>` : ''}
+          </button>`;
+        })
+        .join('');
+      const none = list.length ? '' : `<div class="ac-empty">${q ? `‘${escHtml(q)}’와 맞는 업체를 지도에서 찾지 못했어요` : ''}</div>`;
+      return `${rows}${none}<div class="ac-note">지도에 없는 업체는 그대로 입력해 저장할 수 있어요.</div>`;
+    }
+    function linkHtml(coords) {
+      if (!coords || !Number.isFinite(Number(coords.lat)) || !Number.isFinite(Number(coords.lng))) return '';
+      return `<span class="ac-link-txt">📍 지도 연결됨 (${Number(coords.lat).toFixed(4)}, ${Number(coords.lng).toFixed(4)})</span><button type="button" class="ac-unlink" data-ac-unlink>연결 해제</button>`;
+    }
+    function attach(form, opts) {
+      const o = opts || {};
+      const nameInput = form.querySelector('input[name="name"]');
+      const indInput = form.querySelector('input[name="industry"]');
+      const regInput = form.querySelector('input[name="region"]');
+      const addrInput = form.querySelector('input[name="address"]');
+      const phoneInput = form.querySelector('input[name="phone"]');
+      const drop = form.querySelector('.ac-suggest');
+      const linkEl = form.querySelector('.ac-link');
+      const latEl = form.querySelector('input[name="ac_lat"]');
+      const lngEl = form.querySelector('input[name="ac_lng"]');
+      const fieldEl = form.querySelector('.ac-name-field') || form;
+
+      let items = [];
+      let active = -1;
+      let open = false;
+      let linked = null; // { lat, lng, addr } — 지도에 연결된 좌표
+      let cleared = false; // 사용자가 '연결 해제'를 눌러 좌표를 지운 상태
+      let pickedPhone = ''; // 자동 채움으로 넣은 전화번호 (다른 후보로 바꿀 때 되돌리기 위해)
+
+      const ready = () => (typeof o.isReady === 'function' ? !!o.isReady() : true);
+      const getPros = () => (typeof o.getProspects === 'function' ? o.getProspects() || [] : []);
+      const getAccs = () => (typeof o.getAccounts === 'function' ? o.getAccounts() || [] : []);
+
+      const syncHidden = () => {
+        if (latEl) latEl.value = linked ? String(linked.lat) : '';
+        if (lngEl) lngEl.value = linked ? String(linked.lng) : '';
+      };
+      const paintLink = () => {
+        if (!linkEl) return;
+        linkEl.innerHTML = linkHtml(linked);
+        linkEl.hidden = !linked;
+      };
+      const closeDrop = () => {
+        open = false;
+        active = -1;
+        if (drop) {
+          drop.hidden = true;
+          drop.innerHTML = '';
+        }
+      };
+      const paintActive = () => {
+        if (!drop) return;
+        drop.querySelectorAll('[data-ac-idx]').forEach((b, i) => b.classList.toggle('on', i === active));
+        const onEl = drop.querySelector('.ac-item.on');
+        if (onEl && onEl.scrollIntoView) {
+          try { onEl.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+        }
+      };
+      const renderDrop = () => {
+        if (!drop || !nameInput) return;
+        const q = String(nameInput.value || '');
+        if (!q.trim()) {
+          closeDrop();
+          return;
+        }
+        if (!ready()) {
+          items = [];
+          active = -1;
+          drop.innerHTML = `<div class="ac-empty">지도 데이터 불러오는 중…</div>`;
+          drop.hidden = false;
+          open = true;
+          return;
+        }
+        items = match(getPros(), q, o.limit || 8);
+        if (active >= items.length) active = -1;
+        drop.innerHTML = suggestHtml(items, q, getAccs(), active);
+        drop.hidden = false;
+        open = true;
+      };
+      const pickAt = (idx) => {
+        const it = items[idx];
+        const p = it && it.p ? it.p : it;
+        if (!p || !p.name) return;
+        if (nameInput) nameInput.value = p.name;
+        if (indInput) indInput.value = p.industry || '';
+        if (regInput) regInput.value = p.region || p.gu || '';
+        if (addrInput) addrInput.value = p.address || '';
+        if (phoneInput) {
+          if (p.phone) {
+            phoneInput.value = p.phone;
+            pickedPhone = p.phone;
+          } else if (pickedPhone && phoneInput.value === pickedPhone) {
+            phoneInput.value = '';
+            pickedPhone = '';
+          }
+        }
+        linked = { lat: Number(p.lat), lng: Number(p.lng), addr: p.address || '' };
+        cleared = false;
+        syncHidden();
+        paintLink();
+        closeDrop();
+        if (typeof o.onChange === 'function') o.onChange('pick', p);
+      };
+      const onDropDown = (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('[data-ac-idx]') : null;
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        pickAt(Number(btn.dataset.acIdx));
+      };
+      const onNameInput = (e) => {
+        if (e && e.isComposing) return; // 한글 조합 중에는 건드리지 않는다
+        active = -1;
+        renderDrop();
+      };
+      const onCompEnd = () => {
+        active = -1;
+        renderDrop();
+      };
+      const onNameKey = (e) => {
+        if (!open || !items.length) return;
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          active = (active + 1) % items.length;
+          paintActive();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          active = (active - 1 + items.length) % items.length;
+          paintActive();
+        } else if (e.key === 'Enter' && active >= 0) {
+          e.preventDefault();
+          pickAt(active);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeDrop();
+        }
+      };
+      const onAddrInput = () => {
+        if (!linked || !addrInput) return;
+        if (norm(addrInput.value) !== norm(linked.addr)) {
+          linked = null;
+          syncHidden();
+          paintLink();
+        }
+      };
+      const onLinkClick = (e) => {
+        const b = e.target && e.target.closest ? e.target.closest('[data-ac-unlink]') : null;
+        if (!b) return;
+        e.preventDefault();
+        linked = null;
+        cleared = true;
+        syncHidden();
+        paintLink();
+        if (typeof o.onChange === 'function') o.onChange('unlink');
+      };
+      const onDocDown = (e) => {
+        if (!form.isConnected) {
+          document.removeEventListener('pointerdown', onDocDown, true);
+          return;
+        }
+        if (!fieldEl.contains(e.target)) closeDrop();
+      };
+
+      if (nameInput) {
+        nameInput.setAttribute('autocomplete', 'off');
+        nameInput.addEventListener('input', onNameInput);
+        nameInput.addEventListener('compositionend', onCompEnd);
+        nameInput.addEventListener('keydown', onNameKey);
+      }
+      if (addrInput) addrInput.addEventListener('input', onAddrInput);
+      if (drop) {
+        drop.addEventListener('pointerdown', onDropDown);
+        drop.addEventListener('click', (e) => { if (e.detail === 0) onDropDown(e); });
+      }
+      if (linkEl) linkEl.addEventListener('click', onLinkClick);
+      document.addEventListener('pointerdown', onDocDown, true);
+      syncHidden();
+      paintLink();
+
+      return {
+        setLink(coords, addr) {
+          if (!coords) return;
+          const lat = Number(coords.lat);
+          const lng = Number(coords.lng);
+          if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+          linked = { lat, lng, addr: String(addr == null ? '' : addr) };
+          cleared = false;
+          syncHidden();
+          paintLink();
+        },
+        clearLink() {
+          linked = null;
+          cleared = true;
+          syncHidden();
+          paintLink();
+        },
+        getCoords() {
+          return linked ? { lat: linked.lat, lng: linked.lng } : null;
+        },
+        wasCleared() {
+          return cleared;
+        },
+        refresh() {
+          if (open) renderDrop();
+        },
+        close() {
+          closeDrop();
+        },
+      };
+    }
+    return { norm, score, match, isRegistered, suggestHtml, linkHtml, attach };
+  })();
+  try { window.SPROUTS_PROSPECT_INDEX = ProspectIndex; } catch (_) {}
+
   /* ----- 영업처 상세 ----- */
   function openDetail(id) {
     const a = S.accounts.find((x) => x.id === id);
@@ -1812,7 +2150,14 @@
     const statusOpts = STATUSES.map((s) => `<option value="${esc(s)}" ${normStatus(v.status) === s ? 'selected' : ''}>${esc(s)}</option>`).join('');
     const body = `
       <form id="accountForm">
-        ${fieldHtml({ label: '업체명', name: 'name', value: v.name || '', required: true, placeholder: '예) 우리마트 본점' })}
+        <div class="field ac-name-field">
+          <label for="f_name">업체명 *</label>
+          <input id="f_name" name="name" type="text" value="${esc(v.name || '')}" placeholder="예) 우리마트 본점" autocomplete="off" required>
+          <input type="hidden" name="ac_lat" value="">
+          <input type="hidden" name="ac_lng" value="">
+          <div class="ac-link" hidden></div>
+          <div class="ac-suggest" hidden></div>
+        </div>
         <div class="field-row">
           ${fieldHtml({ label: '영업 상태', name: 'status', type: 'select', value: normStatus(v.status), options: statusOpts })}
           ${fieldHtml({ label: '영업 담당자', name: 'rep_name', type: 'select', value: v.rep_name || (!id && S.reps.some((r) => r.active && r.name === my) ? my : ''), options: repOpts })}
@@ -1851,6 +2196,18 @@
       body,
       foot: `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">취소</button><button class="btn-primary" type="submit" form="accountForm">${id ? '수정 저장' : '영업처 등록'}</button></div>`,
       onMount: (wrap) => {
+        // v4: 업체명 자동완성(지도 색인) 연결 — 지도 데이터는 백그라운드로 미리 불러 둔다
+        const acCtrl = ProspectIndex.attach(wrap.querySelector('#accountForm'), {
+          getProspects: () => S.prospects,
+          isReady: () => S.prospectsLoaded,
+          getAccounts: () => S.accounts,
+        });
+        // 지도 핀의 '영업처 등록' 프리필·기존 영업처 좌표도 📍 지도 연결됨 배지로 이어서 보여 준다
+        const initCoords = getAccountCoords(a) || (prefill && prefill.lat && prefill.lng ? { lat: Number(prefill.lat), lng: Number(prefill.lng) } : null);
+        if (initCoords) acCtrl.setLink(initCoords, a ? a.address || '' : (prefill && prefill.address) || '');
+        ensureProspects().then(() => {
+          if (wrap.isConnected) acCtrl.refresh();
+        });
         wrap.querySelector('#accountForm').addEventListener('submit', async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target);
@@ -1858,9 +2215,12 @@
           if (!name) return toast('업체명을 입력해 주세요');
           const oldAddr = String(v.address || '').trim();
           const newAddr = String(fd.get('address') || '').trim();
-          let coords = getAccountCoords(v) || (prefill && prefill.lat && prefill.lng ? { lat: Number(prefill.lat), lng: Number(prefill.lng) } : null);
+          // v4: 지도 후보·지도 핀·기존 좌표로 연결돼 있으면 그 좌표를 그대로 쓰고 Nominatim 재지오코딩을 생략한다.
+          let coords = acCtrl.getCoords();
           const btn = wrap.querySelector('button[type="submit"]');
-          if (newAddr && (newAddr !== oldAddr || !coords)) {
+          if (acCtrl.wasCleared()) {
+            coords = null;
+          } else if (!coords && newAddr && (newAddr !== oldAddr || !getAccountCoords(v))) {
             if (btn) { btn.disabled = true; btn.textContent = '위치 찾는 중...'; }
             coords = await geocodeAddress(newAddr);
           } else if (!newAddr) {
