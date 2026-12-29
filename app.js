@@ -1800,10 +1800,10 @@
   }
 
   /* ---------------- 이벤트 ---------------- */
+  // 폼 열기(add-*/edit-*)는 작업자 선택 전에도 볼 수 있고, 실제 저장(제출) 시점의
+  // 각 폼 핸들러에서 ensureWorker() 로 막는다. 아래는 즉시 실행되는 쓰기 동작만.
   const WRITE_ACTS = new Set([
-    'add-account', 'edit-account', 'delete-account',
-    'add-visit', 'edit-visit', 'del-visit', 'cycle-status',
-    'add-prospect', 'add-rep', 'edit-rep', 'toggle-rep', 'del-rep',
+    'delete-account', 'del-visit', 'cycle-status', 'toggle-rep', 'del-rep',
   ]);
 
   document.addEventListener('click', async (e) => {
