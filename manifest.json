@@ -1,7 +1,7 @@
 {
   "name": "숙주·콩나물 영업관리",
   "short_name": "숙주콩나물",
-  "description": "숙주·콩나물 영업처·방문·매출·거래명세서 관리",
+  "description": "숙주·콩나물 영업처·지도·방문·담당자·이력 관리",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

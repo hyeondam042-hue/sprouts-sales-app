@@ -1,5 +1,5 @@
 /* 숙주·콩나물 영업관리 앱 서비스워커 — 정적 파일만 캐시, API는 캐시하지 않음 */
-const CACHE = 'sprouts-v1';
+const CACHE = 'sprouts-v2';
 const ASSETS = [
   './',
   './index.html',

@@ -1,12 +1,16 @@
-/* 숙주·콩나물 영업관리 앱 · Supabase REST 직접 연동 */
+/* 숙주·콩나물 영업관리 앱 v2 · Supabase REST 직접 연동
+ *  - 매출/지출/거래명세서 제거 → 지도·영업처·방문·이력(감사 로그)·설정(담당자 관리)
+ *  - 단가(숙주/콩나물/현재 단가/단가 메모) · 담당자(sales_reps) · 작업자 선택
+ *  - 작성·수정·삭제 감사 로그(activity_logs, insert/select 전용)
+ */
 (() => {
   'use strict';
 
   const CFG = window.SPROUTS_CONFIG || {};
-  const SUP = CFG.SUPPLIER || {};
   const APP_TITLE = CFG.APP_TITLE || '숙주·콩나물 영업관리';
   const API = (CFG.SUPABASE_URL || '').replace(/\/+$/, '');
   const KEY = CFG.SUPABASE_ANON_KEY || '';
+  const WORKER_KEY = 'sprouts_current_worker_v2';
   const PROSPECT_CATS = [
     { key: '개인마트·식자재마트', label: '개인마트·식자재마트', color: '#7C3AED' },
     { key: '야채·청과·시장', label: '야채·청과·시장', color: '#10B981' },
@@ -15,6 +19,7 @@
   ];
   const PROSPECT_COLOR = {};
   PROSPECT_CATS.forEach((c) => { PROSPECT_COLOR[c.key] = c.color; });
+  const STATUSES = ['방문한 곳', '잠재 고객', '계약 고객', '보류', '포기'];
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const view = $('#view');
@@ -22,36 +27,45 @@
   const sheetRoot = $('#sheet-root');
   const toastEl = $('#toast');
 
+  const safeGet = (k) => { try { return localStorage.getItem(k) || ''; } catch (_) { return ''; } };
+  const safeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
+
   const S = {
-    tab: 'home',
+    tab: 'map',
+    ready: false,
+    rep: safeGet(WORKER_KEY),
     accounts: [],
     logs: [],
-    sales: [],
-    contracts: [],
-    q: '',
-    hQ: '',
-    cQ: '',
-    aView: 'list',
-    mFilter: 'all',
+    reps: [],
+    activity: [],
+    // 지도
     mScope: 'all',
+    mFilter: 'all',
+    mStatus: 'all',
+    mRep: 'all',
     mQ: '',
     prospects: [],
     prospectsLoaded: false,
     _prospectIdx: null,
     _unvisitedCache: null,
+    _focusMkey: null,
+    // 영업처
+    q: '',
     aFilter: 'all',
+    aIndustry: 'all',
+    aRep: 'all',
+    // 방문
     vFilter: 'all',
-    salesView: 'sales',
-    month: null,
+    vRep: 'all',
+    // 이력
+    hFilter: 'all',
+    hRep: 'all',
+    hQ: '',
     detailId: null,
-    breakdown: null,
-    ready: false,
   };
 
   /* ---------------- 유틸 ---------------- */
   const won = (n) => (n == null ? '—' : Number(n).toLocaleString('ko-KR'));
-  const money = (n) => (n == null ? '—' : won(n) + '원');
-  const numSize = (n) => (n >= 10000000 ? 'xs' : n >= 1000000 ? 's' : '');
   const BIZ_NO_RE = /\s*\[사업자번호:([^\]]+)\]\s*/;
   const COORD_RE = /\s*\[좌표:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\]\s*/;
   const getAccountBizNo = (a) => {
@@ -110,16 +124,6 @@
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
-  const currMonth = () => todayISO().slice(0, 7);
-  const monthLabel = (ym) => {
-    const [y, m] = ym.split('-');
-    return `${Number(m)}월`;
-  };
-  const shiftMonth = (ym, delta) => {
-    const [y, m] = ym.split('-').map(Number);
-    const d = new Date(y, m - 1 + delta, 1);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-  };
   const shortDate = (iso) => {
     if (!iso) return '—';
     const [, m, d] = iso.split('-');
@@ -135,57 +139,56 @@
     const wd = ['일', '월', '화', '수', '목', '금', '토'][d.getDay()];
     return `${d.getMonth() + 1}월 ${d.getDate()}일 ${wd}요일`;
   };
+  const fmtDateTime = (ts) => {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return String(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
   const daysSince = (iso) => {
     if (!iso) return null;
     const t = new Date(todayISO() + 'T00:00:00');
     const s = new Date(iso + 'T00:00:00');
     return Math.round((t - s) / 86400000);
   };
-  const lastTouch = (a) => a.last_visit_date || a.sales_date || null;
+  const lastTouch = (a) => a.last_visit_date || null;
   const daysAgo = (a) => daysSince(lastTouch(a));
   const esc = (s) =>
     String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  function parseSaleItems(s) {
-    if (!s) return [{ name: '', spec: '', qty: 1, unitPrice: '', amount: '', note: '' }];
-    if (typeof s.items === 'string' && s.items.trim().startsWith('[')) {
-      try {
-        const arr = JSON.parse(s.items);
-        if (Array.isArray(arr) && arr.length) {
-          return arr.map((it) => ({
-            name: it.name || '',
-            spec: it.spec || '',
-            qty: it.qty != null && it.qty !== '' ? it.qty : 1,
-            unitPrice: it.unitPrice != null && it.unitPrice !== '' ? it.unitPrice : '',
-            amount: it.amount != null && it.amount !== '' ? it.amount : '',
-            note: it.note || '',
-          }));
-        }
-      } catch (_) {}
-    }
-    const nm = (s.items && !String(s.items).trim().startsWith('[')) ? String(s.items) : (s.summary || '품목');
-    const amt = s.amount != null ? Number(s.amount) : '';
-    return [{ name: nm, spec: s.quantity || '', qty: 1, unitPrice: amt, amount: amt, note: '' }];
-  }
-  function summarizeItems(items) {
-    const valid = items.filter((it) => (it.name || '').trim() || Number(it.amount) > 0);
-    if (!valid.length) return { summary: '', quantity: '', total: 0 };
-    const first = (valid[0].name || '품목').trim();
-    const summary = valid.length === 1 ? first : `${first} 외 ${valid.length - 1}건`;
-    const quantity = valid.length === 1
-      ? [valid[0].spec, valid[0].qty ? `${valid[0].qty}` : ''].filter(Boolean).join(' × ')
-      : `총 ${valid.length}종`;
-    const total = valid.reduce((sum, it) => sum + (Number(it.amount) || 0), 0);
-    return { summary, quantity, total };
-  }
-  const isClosedStatus = (st) => st === '보류' || st === '포기' || st === '보류·포기';
-  const statusTone = (st) =>
-    st === '계약 고객' ? 'g' : st === '잠재 고객' ? 'b' : isClosedStatus(st) ? '' : '';
+  const normStatus = (st) => (!st ? '방문한 곳' : st === '보류·포기' ? '보류' : st);
+  const isClosedStatus = (st) => normStatus(st) === '보류' || normStatus(st) === '포기';
+  const statusTone = (st) => {
+    const n = normStatus(st);
+    return n === '계약 고객' ? 'g' : n === '잠재 고객' ? 'b' : n === '보류' ? 'a' : '';
+  };
+  const statusMatches = (st, want) => {
+    if (!want || want === 'all') return true;
+    return normStatus(st) === want;
+  };
+  const fmtPrice = (v) => {
+    const s = String(v == null ? '' : v).trim();
+    if (!s) return '';
+    return /^\d+$/.test(s) ? `${Number(s).toLocaleString('ko-KR')}원` : s;
+  };
+  const priceBits = (a) => {
+    const out = [];
+    if (a.mung_price) out.push(`숙주 ${fmtPrice(a.mung_price)}`);
+    if (a.bean_price) out.push(`콩나물 ${fmtPrice(a.bean_price)}`);
+    if (a.current_price) out.push(`현재 단가 ${fmtPrice(a.current_price)}`);
+    if (a.price_note) out.push(`단가 메모 ${a.price_note}`);
+    return out;
+  };
+  const trackText = (r) => {
+    if (!r) return '';
+    return [r.created_by ? `작성: ${r.created_by}` : '', r.updated_by ? `수정: ${r.updated_by}` : ''].filter(Boolean).join(' · ');
+  };
 
   function toast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.add('show');
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => toastEl.classList.remove('show'), 2200);
+    toast._t = setTimeout(() => toastEl.classList.remove('show'), 2600);
   }
 
   /* ---------------- API ---------------- */
@@ -204,75 +207,101 @@
   const enc = (v) => encodeURIComponent(v);
 
   async function loadAll() {
-    const [accounts, logs, sales, contracts] = await Promise.all([
+    const [accounts, logs, reps, activity] = await Promise.all([
       rest('/accounts?select=*&order=name.asc'),
       rest('/visit_logs?select=*&order=visit_date.desc.nullslast,created_at.desc'),
-      rest('/sales?select=*&order=sale_date.desc.nullslast'),
-      rest('/contracts?select=*&order=created_at.desc'),
+      rest('/sales_reps?select=*&order=created_at.asc'),
+      rest('/activity_logs?select=*&order=created_at.desc&limit=500'),
     ]);
     S.accounts = accounts || [];
     S.logs = logs || [];
-    S.sales = sales || [];
-    S.contracts = contracts || [];
+    S.reps = reps || [];
+    S.activity = activity || [];
     S.ready = true;
   }
 
+  const insertRow = (table, row) => rest('/' + table, { method: 'POST', body: row, prefer: 'return=representation' }).then((res) => (Array.isArray(res) ? res[0] : res));
   const patchAccount = (id, patch) => rest(`/accounts?id=eq.${enc(id)}`, { method: 'PATCH', body: patch });
-  const patchSale = (id, patch) => rest(`/sales?id=eq.${enc(id)}`, { method: 'PATCH', body: patch });
   const patchLog = (id, patch) => rest(`/visit_logs?id=eq.${enc(id)}`, { method: 'PATCH', body: patch });
-  const createRow = (table, row) => rest('/' + table, { method: 'POST', body: row });
+  const patchRep = (id, patch) => rest(`/sales_reps?id=eq.${enc(id)}`, { method: 'PATCH', body: patch });
   const deleteRow = (table, id) => rest(`/${table}?id=eq.${enc(id)}`, { method: 'DELETE' });
 
-  /* ---------------- 계산 ---------------- */
-  const PAID_TAG_RE = /\s*\[일부입금:(\d+)\]\s*/g;
-  const stripPaidTag = (memo) => String(memo || '').replace(PAID_TAG_RE, ' ').trim();
-  const parsePaidAmount = (s) => {
-    if (!s || isExpense(s)) return 0;
-    const total = Math.max(0, Math.round(Number(s.amount || 0)));
-    if (s.payment_status === '입금 완료') return total;
-    if (s.payment_status === '일부 입금') {
-      const m = String(s.memo || '').match(/\[일부입금:(\d+)\]/);
-      const val = m ? Number(m[1]) : 0;
-      return Math.max(0, Math.min(total, Math.round(val)));
-    }
-    return 0;
-  };
-  const withPaidTag = (memo, status, paidAmt) => {
-    const clean = stripPaidTag(memo);
-    const num = Math.max(0, Math.round(Number(paidAmt || 0)));
-    if (status === '일부 입금' && num > 0) {
-      return clean ? `${clean} [일부입금:${num}]` : `[일부입금:${num}]`;
-    }
-    return clean || null;
-  };
-  const saleRemaining = (s) => {
-    if (!s || isExpense(s)) return 0;
-    return Math.max(0, Math.round(Number(s.amount || 0)) - parsePaidAmount(s));
-  };
-  const isUnpaidSale = (s) => !isExpense(s) && saleRemaining(s) > 0;
-  const saleStatusClass = (s) => (s.payment_status === '입금 완료' ? 'done' : s.payment_status === '일부 입금' ? 'part' : 'warn');
-  const isExpense = (s) => s && s.payment_status === '지출';
-  const realSales = () => S.sales.filter((s) => !isExpense(s));
-  const realExpenses = () => S.sales.filter((s) => isExpense(s));
-  const unpaidSales = () => realSales().filter((s) => isUnpaidSale(s));
-  const unpaidTotal = () => unpaidSales().reduce((a, s) => a + saleRemaining(s), 0);
-  const monthSales = (ym) => realSales().filter((s) => (s.sale_date || '').slice(0, 7) === ym);
-  const monthTotal = (ym) => monthSales(ym).reduce((a, s) => a + (s.amount || 0), 0);
-  const monthExpenses = (ym) => realExpenses().filter((s) => (s.sale_date || '').slice(0, 7) === ym);
-  const monthExpenseTotal = (ym) => monthExpenses(ym).reduce((a, s) => a + (s.amount || 0), 0);
+  /* ---------------- 작업자(현재 이름) ---------------- */
+  const findActiveRep = (name) => S.reps.find((r) => r.name === name && r.active);
+  const activeReps = () => S.reps.filter((r) => r.active);
+  const workerValid = () => !!(S.rep && findActiveRep(S.rep));
 
-  function needsContact(a) {
-    if (!a.contact_alert) return false;
-    if (isClosedStatus(a.status)) return false;
-    if (a.next_contact_date && a.next_contact_date > todayISO()) return false;
-    const d = daysAgo(a);
-    return d == null || d >= 30;
+  function ensureWorker() {
+    if (workerValid()) return true;
+    toast(S.rep ? '비활성 상태인 담당자입니다. 작업자를 다시 선택해 주세요' : '먼저 작업자 이름을 선택해 주세요');
+    openWorkerPicker();
+    return false;
   }
-  function revisitList() {
-    return S.accounts
-      .filter((a) => a.status === '잠재 고객' && daysAgo(a) != null)
-      .sort((a, b) => daysAgo(b) - daysAgo(a));
+
+  function setWorker(name) {
+    S.rep = name;
+    safeSet(WORKER_KEY, name);
+    closeSheet();
+    render();
+    toast(`현재 작업자: ${name}`);
   }
+
+  /* ---------------- 감사 로그 기록 ---------------- */
+  async function writeLog({ action, target_type, target_id, target_name, summary, snapshot, actor }) {
+    const row = {
+      actor_name: actor || S.rep,
+      action,
+      target_type,
+      target_id: target_id ? String(target_id) : null,
+      target_name: target_name || null,
+      summary,
+      snapshot: snapshot || null,
+    };
+    if (!row.actor_name) throw new Error('작업자 이름이 없습니다');
+    return rest('/activity_logs', { method: 'POST', body: row, prefer: 'return=minimal' });
+  }
+
+  /* ---------------- 스냅샷/변경 비교 ---------------- */
+  const FIELD_LABELS = {
+    name: '업체명', status: '영업 상태', rep_name: '담당자', region: '지역', industry: '업종',
+    phone: '전화번호', address: '주소', ceo_name: '대표자', source: '유입경로',
+    current_supplier: '현재 거래처', current_price: '현재 단가(기존 거래처)', mung_price: '숙주 단가',
+    bean_price: '콩나물 단가', price_note: '단가 메모', sample_reaction: '샘플 반응',
+    last_visit_date: '마지막 방문일', next_contact_date: '다음 연락일', sales_date: '영업일',
+    total_sales_note: '메모', account_id: '영업처 ID', account_name: '영업처', title: '제목',
+    visit_date: '날짜', log_type: '유형', process_status: '처리 상태', content: '내용',
+    role: '역할', active: '사용 여부', id: 'ID', created_at: '등록일', created_by: '작성자',
+    updated_by: '수정자', updated_at: '수정일',
+  };
+  const ACCOUNT_FIELDS = ['name', 'status', 'rep_name', 'region', 'industry', 'phone', 'address', 'ceo_name', 'source', 'current_supplier', 'current_price', 'mung_price', 'bean_price', 'price_note', 'sample_reaction', 'last_visit_date', 'next_contact_date', 'total_sales_note'];
+  const LOG_FIELDS = ['account_name', 'rep_name', 'title', 'visit_date', 'log_type', 'process_status', 'content'];
+  const ACCOUNT_DISPLAY = ['name', 'status', 'rep_name', 'region', 'industry', 'phone', 'address', 'ceo_name', 'source', 'current_supplier', 'current_price', 'mung_price', 'bean_price', 'price_note', 'sample_reaction', 'last_visit_date', 'next_contact_date', 'total_sales_note'];
+  const LOG_DISPLAY = ['account_name', 'rep_name', 'title', 'visit_date', 'log_type', 'process_status', 'content'];
+  const REP_DISPLAY = ['name', 'role', 'phone', 'active'];
+
+  const pickFields = (obj, fields) => {
+    const out = {};
+    fields.forEach((f) => {
+      const v = obj ? obj[f] : undefined;
+      out[f] = v === undefined || v === null ? '' : v;
+    });
+    return out;
+  };
+  const dispVal = (field, val) => {
+    if (val === undefined || val === null || val === '') return '';
+    if (field === 'total_sales_note') return stripBizNo(val);
+    if (field === 'active') return val === true || val === 'true' ? '활성' : '비활성';
+    return String(val);
+  };
+  const diffFields = (before, after, fields) => {
+    const out = [];
+    fields.forEach((f) => {
+      const b = dispVal(f, before[f]);
+      const a = dispVal(f, after[f]);
+      if (b !== a) out.push({ field: f, label: FIELD_LABELS[f] || f, before: b, after: a });
+    });
+    return out;
+  };
 
   /* ---------------- 공통 조각 ---------------- */
   const ICON = {
@@ -282,260 +311,61 @@
       '<svg viewBox="0 0 24 24"><path d="M6.5 3.5h3l1.5 4-2 1.5a10 10 0 0 0 5 5L15.5 12l4 1.5v3a2 2 0 0 1-2.2 2A15.5 15.5 0 0 1 4.5 5.7a2 2 0 0 1 2-2.2Z"/></svg>',
     calendar:
       '<svg viewBox="0 0 24 24"><path d="M7 3v3M17 3v3M4 8h16M5 6h14a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1Z"/></svg>',
-    money: '<svg viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h4"/></svg>',
+    user:
+      '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c1.3-3.7 4.1-5.5 7.5-5.5s6.2 1.8 7.5 5.5"/></svg>',
     plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     chev: '<svg class="chev" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>',
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>',
     doc: '<svg viewBox="0 0 24 24"><path d="M7 3h7l4 4v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v4h4"/></svg>',
   };
 
-  function pill(text, tone) {
-    return `<span class="pill ${tone || ''}">${esc(text)}</span>`;
-  }
+  const pill = (text, tone) => `<span class="pill ${tone || ''}">${esc(text)}</span>`;
+  const repBadge = (name) =>
+    name
+      ? `<span class="rep-badge">${ICON.user}${esc(name)}</span>`
+      : '';
+  const repBadgeNone = () => `<span class="rep-badge none">담당 미지정</span>`;
 
-  function accountRow(a, opts = {}) {
-    const unpaid = unpaidSales().filter((s) => s.account_id === a.id).reduce((x, s) => x + (s.amount || 0), 0);
-    const d = daysAgo(a);
-    const metaParts = [];
-    if (a.region) metaParts.push(esc(a.region));
-    if (a.industry) metaParts.push(esc(a.industry));
-    metaParts.push(d != null ? `${d}일 전` : '기록 없음');
-    const right = unpaid
-      ? `<div class="amount red">${won(unpaid)}<span style="font-size:12px;font-weight:700">원</span></div>`
-      : opts.showStatus !== false
-        ? pill(a.status || '미지정', statusTone(a.status))
-        : '';
-    return `
-      <button class="row" data-act="detail" data-id="${a.id}">
-        <span class="avatar ${unpaid ? 'warn' : ''}">${ICON.store}</span>
-        <span class="body">
-          <span class="name">${esc(a.name)}</span>
-          <span class="meta">${metaParts.join(' · ')}</span>
-        </span>
-        <span class="right">${right}${ICON.chev}</span>
-      </button>`;
-  }
+  const isBlankLog = (l) => !l.title && !l.visit_date && !l.content && !l.account_id;
+  const activeLogs = () => S.logs.filter((l) => !isBlankLog(l));
 
-  /* ---------------- 탭별 렌더 ---------------- */
+  /* ---------------- 상단바 ---------------- */
   function renderTopbar() {
     const map = {
-      home: { title: APP_TITLE, sub: todayLabel() },
-      customers: { title: '계약고객', sub: `계약 ${S.accounts.filter((a) => a.status === '계약 고객').length}곳` },
+      map: { title: '지도', sub: `내 영업처 ${S.accounts.length}곳` },
       accounts: { title: '영업처', sub: `전체 ${S.accounts.length}곳` },
       visits: { title: '방문·응대', sub: `기록 ${activeLogs().length}건` },
-      sales: { title: '매출·지출', sub: `매출 ${realSales().length}건 · 지출 ${realExpenses().length}건 · 계약 ${S.contracts.length}건` },
+      history: { title: '이력', sub: `기록 ${S.activity.length}건` },
+      settings: { title: '설정', sub: `담당자 ${activeReps().length}명 활동 중` },
     };
-    const t = map[S.tab];
-    const salesAct = S.salesView === 'sales' ? 'add-sale' : S.salesView === 'expenses' ? 'add-expense' : 'add-contract';
-    const salesLbl = S.salesView === 'sales' ? '매출' : S.salesView === 'expenses' ? '지출' : '계약';
+    const t = map[S.tab] || map.map;
     const action =
-      S.tab === 'customers'
-        ? `<button class="btn-primary" data-act="add-contract">${ICON.plus}계약</button>`
+      S.tab === 'map'
+        ? `<button class="btn-primary" data-act="add-account">${ICON.plus}영업처</button>`
         : S.tab === 'accounts'
-          ? `<button class="icon-btn" data-act="add-account" aria-label="영업처 추가">${ICON.plus}</button>`
+          ? `<button class="btn-primary" data-act="add-account">${ICON.plus}추가</button>`
           : S.tab === 'visits'
-            ? `<button class="btn-primary" data-act="add-visit">${ICON.plus}방문 기록</button>`
-            : S.tab === 'sales'
-              ? `<button class="btn-primary" data-act="${salesAct}">${ICON.plus}${salesLbl}</button>`
-              : `<button class="btn-primary" data-act="add-visit">${ICON.plus}기록</button>`;
-    topbar.innerHTML = `<div><h1>${esc(t.title)}</h1><span class="sub">${esc(t.sub)}</span></div><div class="topbar-actions">${action}</div>`;
+            ? `<button class="btn-primary" data-act="add-visit">${ICON.plus}기록</button>`
+            : S.tab === 'settings'
+              ? `<button class="btn-primary" data-act="add-rep">${ICON.plus}담당자</button>`
+              : '';
+    const worker = `
+      <button class="worker-chip ${workerValid() ? '' : 'unset'}" data-act="pick-worker" aria-label="작업자 선택">
+        ${ICON.user}<span class="wc-k">작업자:</span><span class="wc-name">${S.rep ? esc(S.rep) : '선택'}</span>
+        <svg viewBox="0 0 24 24" style="width:12px;height:12px;flex:0 0 12px"><path d="m6 9 6 6 6-6"/></svg>
+      </button>`;
+    topbar.innerHTML = `<div><h1>${esc(t.title)}</h1><span class="sub">${esc(t.sub)}</span></div><div class="topbar-actions">${worker}${action}</div>`;
   }
 
-  function homeBodyHtml() {
-    const q = normName(S.hQ);
-    if (q) {
-      const isNum = /^\d+$/.test(q);
-      const hits = S.accounts.filter((a) =>
-        normName(a.name).includes(q) || (isNum && normName(a.phone).includes(q))
-      );
-      return `
-        <section class="section" style="margin-top:8px">
-          <div class="section-head"><h2>검색 결과<span class="count">${hits.length}곳</span></h2><span class="more">눌러서 상세 보기</span></div>
-          <div class="list">
-            ${hits.length ? hits.map((a) => accountRow(a, { showStatus: true })).join('') : `<div class="empty"><b>찾는 업체 없음</b>검색어를 바꾸거나 영업처를 추가해 보세요</div>`}
-          </div>
-        </section>
-      `;
-    }
-
-    const ym = currMonth();
-    const mTotal = monthTotal(ym);
-    const uTotal = unpaidTotal();
-    const uList = unpaidSales();
-    const contact = S.accounts
-      .filter((a) => needsContact(a) && a.status !== '계약 고객' && a.status !== '잠재 고객')
-      .sort((a, b) => (daysAgo(b) || 0) - (daysAgo(a) || 0));
-    const revisit = revisitList();
-    const recent = activeLogs().slice(0, 3);
-
-    return `
-      <div class="home-top">
-        <section class="card hero">
-          <div class="cell">
-            <div class="label">${monthLabel(ym)} 매출</div>
-            <div class="amount"><span class="hero-num ${numSize(mTotal)}">${won(mTotal)}</span><span class="unit">원</span></div>
-          </div>
-          <div class="cell unpaid">
-            <div class="row2"><span class="label">미수</span><span class="badge-count">${uList.length}건</span></div>
-            <div class="amount"><span class="hero-num ${numSize(uTotal)}">${won(uTotal)}</span><span class="unit">원</span></div>
-          </div>
-        </section>
-
-        <div class="quick quick-3">
-          <button data-act="add-visit">${ICON.calendar}방문 기록</button>
-          <button data-act="add-account">${ICON.store}영업처 추가</button>
-          <button class="alt" data-act="add-sale">${ICON.money}매출 등록</button>
-        </div>
-      </div>
-
-      <div class="home-grid">
-      <section class="section">
-        <div class="section-head">
-          <h2>${uList.length ? '미수금 업체' : '미수금'}<span class="count">${uList.length}건</span></h2>
-          <button class="more" data-act="tab" data-tab="sales">전체 보기</button>
-        </div>
-        <div class="list">
-          ${uList.length
-            ? uList
-                .slice(0, 4)
-                .map((s) => {
-                  const acc = S.accounts.find((a) => a.id === s.account_id);
-                  const rem = saleRemaining(s);
-                  const paid = parsePaidAmount(s);
-                  return `<button class="row" data-act="${acc ? 'detail' : 'tab'}" ${acc ? `data-id="${acc.id}"` : 'data-tab="sales"'}>
-                    <span class="avatar warn">${ICON.store}</span>
-                    <span class="body">
-                      <span class="name">${esc(s.account_name || (acc && acc.name) || '이름 없음')}</span>
-                      <span class="meta"><span class="dot red"></span>${esc(s.summary || '미수')}${paid > 0 ? ` · ${won(paid)}원 입금` : ''} · ${longDate(s.sale_date)}</span>
-                    </span>
-                    <span class="right"><span class="amount red">${won(rem)}<span style="font-size:12px">원</span></span>${ICON.chev}</span>
-                  </button>`;
-                })
-                .join('')
-            : `<div class="empty"><b>미수금 없음</b>입금이 모두 완료됐어요</div>`}
-        </div>
-      </section>
-
-      <section class="section">
-        <div class="section-head">
-          <h2>연락 필요<span class="count">${contact.length}곳</span></h2>
-          <button class="more" data-act="tab" data-tab="accounts" data-filter="contact">전체 보기</button>
-        </div>
-        <div class="list">
-          ${
-            contact.length
-              ? contact.slice(0, 3).map((a) => accountRow(a, { showStatus: true })).join('')
-              : `<div class="empty"><b>연락할 곳 없음</b>최근에 다 돌았어요</div>`
-          }
-        </div>
-      </section>
-
-      <section class="section">
-        <div class="section-head">
-          <h2>재방문 우선순위<span class="count">${revisit.length}곳</span></h2>
-          <button class="more" data-act="tab" data-tab="accounts" data-filter="잠재 고객">전체 보기</button>
-        </div>
-        <div class="list">
-          ${
-            revisit.length
-              ? revisit.slice(0, 3).map((a) => accountRow(a)).join('')
-              : `<div class="empty"><b>잠재 고객 없음</b>영업처 상태를 '잠재 고객'으로 두면 여기 모여요</div>`
-          }
-        </div>
-      </section>
-
-      <section class="section">
-        <div class="section-head">
-          <h2>최근 방문</h2>
-          <button class="more" data-act="tab" data-tab="visits">전체 보기</button>
-        </div>
-        <div class="list">
-          ${
-            recent.length
-              ? recent
-                  .map(
-                    (l) => `<button class="row" data-act="edit-visit" data-id="${l.id}">
-                      <span class="avatar ${l.process_status === '완료' ? 'done' : l.process_status === '취소' ? '' : 'warn'}">${ICON.calendar}</span>
-                      <span class="body">
-                        <span class="name">${esc(l.account_name || l.title || '기록')}</span>
-                        <span class="meta">${longDate(l.visit_date)} · ${esc(l.log_type || '방문')}${l.content ? ' · ' + esc(l.content.slice(0, 22)) : ''}</span>
-                      </span>
-                      <span class="right">${pill(l.process_status || '접수', l.process_status === '완료' ? 'g' : l.process_status === '취소' ? '' : 'b')}${ICON.chev}</span>
-                    </button>`
-                  )
-                  .join('')
-              : `<div class="empty"><b>방문 기록 없음</b>첫 방문을 기록해 보세요</div>`
-          }
-        </div>
-      </section>
-      </div>
-    `;
+  function workerBannerHtml() {
+    if (workerValid()) return '';
+    const msg = S.rep
+      ? `현재 작업자 [${esc(S.rep)}] 님이 비활성 상태예요. 다른 작업자를 선택해 주세요.`
+      : '영업 담당자(작업자)를 선택하면 등록·수정·삭제 기록에 이름이 남아요. 지도·목록 보기는 이름 선택 전에도 그대로 쓸 수 있어요.';
+    return `<div class="worker-banner"><span>${msg}</span><button type="button" data-act="pick-worker">${S.rep ? '작업자 변경' : '이름 선택'}</button></div>`;
   }
 
-  function homeView() {
-    return `
-      <div class="search ${S.hQ ? 'filled' : ''}" style="margin-bottom:10px">
-        ${ICON.search}
-        <input id="hq" type="search" inputmode="search" placeholder="업체명 검색" value="${esc(S.hQ || '')}">
-        <button class="clear" data-act="clear-hq" aria-label="지우기">×</button>
-      </div>
-      <div id="home-body">${homeBodyHtml()}</div>
-    `;
-  }
-
-  function filteredAccounts() {
-    const q = S.q.trim().toLowerCase();
-    let list = S.accounts.slice();
-    if (S.aFilter === 'contact') list = list.filter(needsContact).sort((a, b) => (daysAgo(b) || 0) - (daysAgo(a) || 0));
-    else if (S.aFilter === '보류') list = list.filter((a) => a.status === '보류' || a.status === '보류·포기');
-    else if (S.aFilter !== 'all') list = list.filter((a) => a.status === S.aFilter);
-    if (q) {
-      list = list.filter((a) =>
-        [a.name, a.region, a.industry, a.address, a.phone, a.ceo_name, a.current_supplier, a.total_sales_note, a.status]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase()
-          .includes(q)
-      );
-    }
-    return list;
-  }
-
-  function accountsView() {
-    const seg = `<div class="seg acc-seg">
-      <button class="${S.aView === 'list' ? 'active' : ''}" data-act="a-view" data-view="list">목록</button>
-      <button class="${S.aView === 'map' ? 'active' : ''}" data-act="a-view" data-view="map">지도</button>
-    </div>`;
-    if (S.aView === 'map') return seg + accountsMapHtml();
-
-    const counts = {
-      all: S.accounts.length,
-      contact: S.accounts.filter(needsContact).length,
-      hold: S.accounts.filter((a) => a.status === '보류' || a.status === '보류·포기').length,
-      drop: S.accounts.filter((a) => a.status === '포기').length,
-    };
-    const chip = (key, label, n) =>
-      `<button class="chip ${S.aFilter === key ? 'active' : ''}" data-act="a-filter" data-filter="${key}">${label}${n != null ? ` <span class="n">${n}</span>` : ''}</button>`;
-    return `
-      ${seg}
-      <div class="search ${S.q ? 'filled' : ''}">
-        ${ICON.search}
-        <input id="q" type="search" inputmode="search" placeholder="업체명·지역·전화번호 검색" value="${esc(S.q)}">
-        <button class="clear" data-act="clear-q" aria-label="지우기">×</button>
-      </div>
-      <div class="chips">
-        ${chip('all', '전체', counts.all)}
-        ${chip('contact', '연락 필요', counts.contact)}
-        ${chip('계약 고객', '계약 고객', S.accounts.filter((a) => a.status === '계약 고객').length)}
-        ${chip('잠재 고객', '잠재 고객', S.accounts.filter((a) => a.status === '잠재 고객').length)}
-        ${chip('방문한 곳', '방문한 곳', S.accounts.filter((a) => a.status === '방문한 곳').length)}
-        ${chip('보류', '보류', counts.hold)}
-        ${chip('포기', '포기', counts.drop)}
-      </div>
-      <div id="accounts-results">${accountsResultsHtml()}</div>
-    `;
-  }
-
+  /* ---------------- 지도 ---------------- */
   function normName(s) {
     return String(s || '').replace(/\s+/g, '').replace(/[()·\-_]/g, '').toLowerCase();
   }
@@ -587,26 +417,33 @@
   function mapMatchesQuery(item) {
     const q = normName(S.mQ);
     if (!q) return true;
-    return (
-      normName(item.name).includes(q) ||
-      (q.length >= 2 && normName(item.region).includes(q))
-    );
+    return normName(item.name).includes(q) || (q.length >= 2 && normName(item.region).includes(q));
+  }
+
+  function accountPassesMapFilters(a, ignoreIndustry) {
+    const f = S.mFilter || 'all';
+    if (!ignoreIndustry && f !== 'all' && (a.industry || '') !== f) return false;
+    if (!statusMatches(a.status, S.mStatus)) return false;
+    const rp = S.mRep || 'all';
+    if (rp === '__none__') {
+      if (a.rep_name) return false;
+    } else if (rp !== 'all' && (a.rep_name || '') !== rp) return false;
+    return true;
   }
 
   function mapFilteredAccounts() {
-    const f = S.mFilter || 'all';
-    const base = f === 'all'
-      ? S.accounts
-      : S.accounts.filter((a) => (a.industry || '') === f);
-    return base.filter(mapMatchesQuery);
+    return S.accounts.filter((a) => accountPassesMapFilters(a, false) && mapMatchesQuery(a));
+  }
+
+  function prospectsVisible() {
+    return (S.mScope || 'all') !== 'mine' && (S.mStatus || 'all') === 'all' && (S.mRep || 'all') === 'all';
   }
 
   function mapFilteredProspects() {
+    if (!prospectsVisible()) return [];
     const base0 = unvisitedProspects();
     const f = S.mFilter || 'all';
-    const base = f === 'all'
-      ? base0
-      : base0.filter((p) => (p.industry || '') === f);
+    const base = f === 'all' ? base0 : base0.filter((p) => (p.industry || '') === f);
     return base.filter(mapMatchesQuery);
   }
 
@@ -624,7 +461,7 @@
         id: a.id,
         mkey: c ? `a:${a.id}` : '',
         name: a.name,
-        sub: [a.status || '방문한 곳', a.industry || '', a.region || ''].filter(Boolean).join(' · '),
+        sub: [normStatus(a.status), a.industry || '', a.region || '', a.rep_name ? `담당 ${a.rep_name}` : ''].filter(Boolean).join(' · '),
         hasCoords: !!c,
       });
     });
@@ -656,14 +493,24 @@
     `;
   }
 
-  function accountsMapHtml() {
+  function repSelectOptions(selected, includeAll, allLabel, includeNone) {
+    const names = activeReps().map((r) => r.name);
+    if (selected && selected !== 'all' && selected !== '__none__' && !names.includes(selected)) names.push(selected);
+    let html = '';
+    if (includeAll) html += `<option value="all" ${selected === 'all' ? 'selected' : ''}>${esc(allLabel || '전체 담당자')}</option>`;
+    if (includeNone) html += `<option value="__none__" ${selected === '__none__' ? 'selected' : ''}>담당 미지정</option>`;
+    html += names.map((n) => `<option value="${esc(n)}" ${selected === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
+    return html;
+  }
+
+  function mapView() {
     const scope = S.mScope || 'all';
     const baseAcc = S.accounts;
     const basePro = unvisitedProspects();
     const inCat = (ind, f) => (f === 'all' ? true : (ind || '') === f);
     const cntOf = (ind) => {
-      const mCnt = scope === 'prospect' ? 0 : baseAcc.filter((a) => inCat(a.industry, ind)).length;
-      const pCnt = scope === 'mine' ? 0 : basePro.filter((p) => inCat(p.industry, ind)).length;
+      const mCnt = scope === 'prospect' ? 0 : baseAcc.filter((a) => accountPassesMapFilters(a, false) && inCat(a.industry, ind)).length;
+      const pCnt = prospectsVisible() ? basePro.filter((p) => inCat(p.industry, ind)).length : 0;
       return mCnt + pCnt;
     };
     const scopeChip = (key, label, n) =>
@@ -675,6 +522,9 @@
     const proList = scope === 'mine' ? [] : mapFilteredProspects();
     const withCoords = myList.filter((a) => !!getAccountCoords(a));
     const withoutCoords = myList.filter((a) => !getAccountCoords(a));
+    const statusOpts = ['all', ...STATUSES]
+      .map((st) => `<option value="${st}" ${S.mStatus === st ? 'selected' : ''}>${st === 'all' ? '전체 상태' : st}</option>`)
+      .join('');
 
     return `
       <div class="search ${S.mQ ? 'filled' : ''}" style="margin-bottom:8px">
@@ -690,6 +540,10 @@
       <div class="chips">
         ${chip('all', '전체 업종', cntOf('all'))}
         ${PROSPECT_CATS.map((c) => chip(c.key, c.label, cntOf(c.key))).join('\n        ')}
+      </div>
+      <div class="filter-row">
+        <label class="mini-select"><span>담당자</span><select id="mRep" aria-label="담당자 필터">${repSelectOptions(S.mRep || 'all', true, '전체 담당자', true)}</select></label>
+        <label class="mini-select"><span>상태</span><select id="mStatus" aria-label="상태 필터">${statusOpts}</select></label>
       </div>
       <div id="map-search-results">${mapSearchResultsHtml()}</div>
       <div class="map-legend">
@@ -710,7 +564,7 @@
         withoutCoords.length
           ? `<div class="section" style="margin-top:14px">
               <div class="section-head"><h2>내 영업처 주소 미등록<span class="count">${withoutCoords.length}곳</span></h2><span class="more">눌러서 주소 추가</span></div>
-              <div class="list">${withoutCoords.slice(0, 12).map((a) => accountRow(a)).join('')}${withoutCoords.length > 12 ? `<div class="empty" style="padding:14px">외 ${withoutCoords.length - 12}곳은 목록 탭에서 검색해 수정할 수 있어요</div>` : ''}</div>
+              <div class="list">${withoutCoords.slice(0, 12).map((a) => accountRow(a)).join('')}${withoutCoords.length > 12 ? `<div class="empty" style="padding:14px">외 ${withoutCoords.length - 12}곳은 영업처 탭에서 검색해 수정할 수 있어요</div>` : ''}</div>
             </div>`
           : ''
       }
@@ -787,10 +641,12 @@
       });
     }
 
-    // 2) 내 영업처 마커 (계약: 초록, 잠재: 파랑, 방문: 주황, 보류: 회색)
+    // 2) 내 영업처 마커 (계약: 초록, 잠재: 파랑, 방문: 주황, 보류·포기: 회색)
     if (scope !== 'prospect') {
-      const colorOf = (st) =>
-        st === '계약 고객' ? '#0F9D58' : st === '잠재 고객' ? '#2563EB' : isClosedStatus(st) ? '#9CA3AF' : '#F59E0B';
+      const colorOf = (st) => {
+        const n = normStatus(st);
+        return n === '계약 고객' ? '#0F9D58' : n === '잠재 고객' ? '#2563EB' : isClosedStatus(n) ? '#9CA3AF' : '#F59E0B';
+      };
       const list = mapFilteredAccounts().filter((a) => !!getAccountCoords(a));
       mineCount = list.length;
       list.forEach((a) => {
@@ -798,13 +654,16 @@
         if (!c) return;
         bounds.push([c.lat, c.lng]);
         const d = daysAgo(a);
+        const prices = priceBits(a);
         const pop = `
           <div class="map-pop">
             <div class="map-pop-head">
               <b>${esc(a.name)}</b>
-              <span class="pill ${statusTone(a.status)}">${esc(a.status || '방문한 곳')}</span>
+              <span class="pill ${statusTone(a.status)}">${esc(normStatus(a.status))}</span>
             </div>
             <div class="map-pop-meta">${[a.industry, a.region, d != null ? `${d}일 전 방문` : ''].filter(Boolean).map(esc).join(' · ') || '정보 없음'}</div>
+            ${prices.length ? `<div class="map-pop-price">${prices.map(esc).join(' · ')}</div>` : ''}
+            ${a.rep_name ? `<div class="map-pop-rep">담당 ${esc(a.rep_name)}</div>` : ''}
             <div class="map-pop-addr">${esc(a.address || '주소 미등록')}</div>
             <div class="map-pop-btns">
               <a class="map-pop-btn naver" href="${naverMapUrl(a)}" target="_blank" rel="noopener">네이버지도</a>
@@ -832,6 +691,14 @@
     if (bounds.length) {
       map.fitBounds(bounds, { padding: [36, 36], maxZoom: bounds.length === 1 ? 16 : 15 });
     }
+    if (S._focusMkey) {
+      const mk = S._mapMarkers && S._mapMarkers[S._focusMkey];
+      if (mk) {
+        map.setView(mk.getLatLng(), 16, { animate: false });
+        mk.openPopup();
+      }
+      S._focusMkey = null;
+    }
   }
 
   async function initAccountsMap() {
@@ -846,7 +713,7 @@
     try {
       const wasLoaded = S.prospectsLoaded;
       const [L] = await Promise.all([ensureLeaflet(), ensureProspects()]);
-      if (!wasLoaded && S.tab === 'accounts' && S.aView === 'map') {
+      if (!wasLoaded && S.tab === 'map') {
         render();
         return;
       }
@@ -866,153 +733,126 @@
     }
   }
 
-  // 검색어 입력 중에는 결과 목록만 다시 그려 입력창의 한글 조합(IME)을 유지한다
+  /* ---------------- 영업처 목록 ---------------- */
+  function filteredAccounts() {
+    const q = S.q.trim().toLowerCase();
+    let list = S.accounts.slice();
+    if (S.aFilter !== 'all') list = list.filter((a) => statusMatches(a.status, S.aFilter));
+    if (S.aIndustry !== 'all') list = list.filter((a) => (a.industry || '') === S.aIndustry);
+    if (S.aRep === '__none__') list = list.filter((a) => !a.rep_name);
+    else if (S.aRep !== 'all') list = list.filter((a) => (a.rep_name || '') === S.aRep);
+    if (q) {
+      list = list.filter((a) =>
+        [a.name, a.region, a.industry, a.address, a.phone, a.ceo_name, a.current_supplier, a.rep_name, a.mung_price, a.bean_price, a.current_price, a.price_note, a.total_sales_note, a.status]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+          .includes(q)
+      );
+    }
+    return list;
+  }
+
+  function accountRow(a) {
+    const d = daysAgo(a);
+    const metaParts = [];
+    if (a.region) metaParts.push(esc(a.region));
+    if (a.industry) metaParts.push(esc(a.industry));
+    metaParts.push(d != null ? `${d}일 전` : '방문 기록 없음');
+    return `
+      <button class="row" data-act="detail" data-id="${a.id}">
+        <span class="avatar">${ICON.store}</span>
+        <span class="body">
+          <span class="name">${esc(a.name)}</span>
+          <span class="meta">${metaParts.join(' · ')}</span>
+        </span>
+        <span class="right">${pill(normStatus(a.status), statusTone(a.status))}${ICON.chev}</span>
+      </button>`;
+  }
+
+  function priceChipsHtml(a) {
+    const chips = [];
+    if (a.mung_price) chips.push(`<span class="price-chip">숙주 ${esc(fmtPrice(a.mung_price))}</span>`);
+    if (a.bean_price) chips.push(`<span class="price-chip">콩나물 ${esc(fmtPrice(a.bean_price))}</span>`);
+    if (a.current_price) chips.push(`<span class="price-chip legacy">현재 단가 ${esc(fmtPrice(a.current_price))}</span>`);
+    if (a.price_note) chips.push(`<span class="price-chip memo">${esc(a.price_note)}</span>`);
+    return chips.length ? `<div class="acct-prices">${chips.join('')}</div>` : '';
+  }
+
+  function accountCard(a) {
+    const d = daysAgo(a);
+    const metaParts = [];
+    if (a.region) metaParts.push(esc(a.region));
+    if (a.industry) metaParts.push(esc(a.industry));
+    if (a.rep_name) metaParts.push(`담당 ${esc(a.rep_name)}`);
+    metaParts.push(d != null ? `${d}일 전` : '방문 기록 없음');
+    const track = trackText(a);
+    return `
+      <button class="acct-card" data-act="detail" data-id="${a.id}">
+        <div class="acct-top">
+          <span class="avatar">${ICON.store}</span>
+          <span class="acct-main">
+            <span class="acct-name-row"><span class="name">${esc(a.name)}</span>${pill(normStatus(a.status), statusTone(a.status))}</span>
+            <span class="meta">${metaParts.join(' · ')}</span>
+          </span>
+          ${ICON.chev}
+        </div>
+        ${priceChipsHtml(a)}
+        <div class="acct-foot">
+          ${a.rep_name ? repBadge(a.rep_name) : repBadgeNone()}
+          ${track ? `<span class="track">${esc(track)}</span>` : ''}
+        </div>
+      </button>`;
+  }
+
   function accountsResultsHtml() {
     const list = filteredAccounts();
     return `
       <div class="section" style="margin-top:14px">
-        <div class="section-head"><h2>${list.length}곳</h2>${S.q ? `<span class="more">검색 결과</span>` : ''}</div>
+        <div class="section-head"><h2>${list.length}곳</h2>${S.q ? `<span class="more">검색 결과</span>` : `<span class="more">이름순</span>`}</div>
         <div class="list">
-          ${list.length ? list.map((a) => accountRow(a)).join('') : `<div class="empty"><b>찾는 영업처 없음</b>검색어를 바꾸거나 새로 등록해 보세요</div>`}
+          ${list.length ? list.map(accountCard).join('') : `<div class="empty"><b>찾는 영업처 없음</b>검색·필터를 바꾸거나 새로 등록해 보세요</div>`}
         </div>
       </div>
     `;
   }
 
-  /* ---------------- 계약 고객 ---------------- */
-  function clientRows() {
-    return S.accounts
-      .filter((a) => a.status === '계약 고객')
-      .map((a) => {
-        const sales = realSales()
-          .filter((s) => s.account_id === a.id)
-          .sort((x, y) => String(y.sale_date || '').localeCompare(String(x.sale_date || '')));
-        const contracts = S.contracts.filter((c) => c.account_id === a.id);
-        const contract = contracts.find((c) => c.contract_status !== '중단') || contracts[0] || null;
-        const unpaid = sales.filter((s) => isUnpaidSale(s));
-        const unpaidSum = unpaid.reduce((x, s) => x + saleRemaining(s), 0);
-        const latest = sales[0] || null;
-        const logDates = S.logs
-          .filter((l) => l.account_id === a.id && !isBlankLog(l) && l.visit_date)
-          .map((l) => l.visit_date);
-        const lastVisit = [a.last_visit_date, ...logDates].filter(Boolean).sort().pop() || null;
-        const items = (contract && contract.contract_items) || (latest && (latest.items || latest.summary)) || '';
-        const memo = stripBizNo(a.total_sales_note) || (contract && contract.memo) || '';
-        const cycle = (contract && [contract.contract_period, contract.delivery_cycle].filter(Boolean).join(' · ')) || '';
-        return { a, latest, unpaid, unpaidSum, contract, items, memo, cycle, lastVisit };
-      })
-      .sort(
-        (x, y) =>
-          y.unpaidSum - x.unpaidSum ||
-          String((y.latest && y.latest.sale_date) || '').localeCompare(String((x.latest && x.latest.sale_date) || '')) ||
-          x.a.name.localeCompare(y.a.name, 'ko')
-      );
-  }
-
-  function clientCard(r) {
-    const a = r.a;
-    const d = r.lastVisit ? daysSince(r.lastVisit) : null;
-    const tel = (a.phone || '').replace(/[^0-9+]/g, '');
-    const metaBits = [a.region, a.industry].filter(Boolean);
-    const lines = [];
-    lines.push([
-      '최근 매출',
-      r.latest
-        ? `${won(r.latest.amount)}원<em>${shortDate(r.latest.sale_date)}</em>`
-        : '<span class="none">매출 없음</span>',
-    ]);
-    if (r.items) lines.push(['납품 품목', esc(r.items)]);
-    if (r.cycle) lines.push(['계약', esc(r.cycle)]);
-    if (r.memo && r.memo !== r.items) lines.push(['메모', esc(r.memo)]);
-    lines.push([
-      '마지막 방문',
-      r.lastVisit ? `${longDate(r.lastVisit)}<em>${d}일 전</em>` : '<span class="none">기록 없음</span>',
-    ]);
-
+  function accountsView() {
+    const cnt = (key) => S.accounts.filter((a) => statusMatches(a.status, key)).length;
+    const chip = (key, label, n) =>
+      `<button class="chip ${S.aFilter === key ? 'active' : ''}" data-act="a-filter" data-filter="${key}">${label}${n != null ? ` <span class="n">${n}</span>` : ''}</button>`;
+    const industryOpts = ['all', ...PROSPECT_CATS.map((c) => c.key)]
+      .map((k) => `<option value="${esc(k)}" ${S.aIndustry === k ? 'selected' : ''}>${k === 'all' ? '전체 업종' : esc(k)}</option>`)
+      .join('');
     return `
-      <article class="cc">
-        <button class="cc-main" data-act="detail" data-id="${a.id}">
-          <span class="cc-top">
-            <span class="avatar ${r.unpaidSum ? 'warn' : 'done'}">${ICON.store}</span>
-            <span class="cc-name-wrap">
-              <span class="name">${esc(a.name)}</span>
-              <span class="meta">${metaBits.length ? metaBits.map(esc).join(' · ') : '계약 고객'}</span>
-            </span>
-            ${r.unpaidSum
-              ? `<span class="cc-badge"><span class="amount">${won(r.unpaidSum)}<em>원</em></span>${pill('미수', 'r')}</span>`
-              : `${pill('입금 완료', 'g')}`}
-          </span>
-          <span class="cc-info">
-            ${lines
-              .map(([k, v]) => `<span class="cc-line"><span class="k">${k}</span><span class="v">${v}</span></span>`)
-              .join('')}
-          </span>
-        </button>
-        ${
-          tel
-            ? `<div class="cc-actions">
-                <a class="cc-btn" href="tel:${esc(tel)}">${ICON.phone}전화</a>
-                <a class="cc-btn ghost" href="sms:${esc(tel)}">문자</a>
-              </div>`
-            : ''
-        }
-      </article>`;
-  }
-
-  function clientsResultsHtml() {
-    const q = normName(S.cQ);
-    const isNum = /^\d+$/.test(q);
-    const allRows = clientRows();
-    const rows = q
-      ? allRows.filter((r) =>
-          normName(r.a.name).includes(q) ||
-          (isNum && normName(r.a.phone).includes(q))
-        )
-      : allRows;
-    const ym = currMonth();
-    const ids = new Set(rows.map((r) => r.a.id));
-    const monthSum = realSales()
-      .filter((s) => ids.has(s.account_id) && String(s.sale_date || '').slice(0, 7) === ym)
-      .reduce((x, s) => x + (s.amount || 0), 0);
-    const unpaidSum = rows.reduce((x, r) => x + r.unpaidSum, 0);
-    const unpaidCnt = rows.reduce((x, r) => x + r.unpaid.length, 0);
-
-    const stats = rows.length
-      ? `<div class="cc-sum">
-          <span class="s"><span class="k">${monthLabel(ym)} 매출</span><span class="v">${won(monthSum)}<em>원</em></span></span>
-          <span class="s"><span class="k">미수 <b>${unpaidCnt}</b>건</span><span class="v ${unpaidSum ? 'red' : ''}">${won(unpaidSum)}<em>원</em></span></span>
-        </div>`
-      : '';
-
-    const list = rows.length
-      ? `${stats}<div class="cc-list">${rows.map(clientCard).join('')}</div>`
-      : `<div class="list"><div class="empty"><b>${q ? '찾는 계약 고객 없음' : '계약 고객 없음'}</b>${q ? '검색어를 바꿔 보세요' : "영업처 상태를 '계약 고객'으로 바꾸면 여기에 모여요"}</div></div>`;
-
-    return `
-      <section class="section" style="margin-top:6px">
-        <div class="section-head"><h2>계약 고객<span class="count">${rows.length}곳</span></h2>${rows.length ? `<span class="more">${q ? '검색 결과' : '미수 많은 순'}</span>` : ''}</div>
-        ${list}
-      </section>`;
-  }
-
-  function clientsView() {
-    return `
-      <div class="search ${S.cQ ? 'filled' : ''}" style="margin-bottom:8px">
+      <div class="search ${S.q ? 'filled' : ''}">
         ${ICON.search}
-        <input id="cq" type="search" inputmode="search" placeholder="계약 고객 업체명 검색" value="${esc(S.cQ || '')}">
-        <button class="clear" data-act="clear-cq" aria-label="지우기">×</button>
+        <input id="q" type="search" inputmode="search" placeholder="업체명·지역·전화번호·단가 검색" value="${esc(S.q)}">
+        <button class="clear" data-act="clear-q" aria-label="지우기">×</button>
       </div>
-      <div id="clients-results">${clientsResultsHtml()}</div>
+      <div class="chips">
+        ${chip('all', '전체', S.accounts.length)}
+        ${chip('방문한 곳', '방문한 곳', cnt('방문한 곳'))}
+        ${chip('잠재 고객', '잠재 고객', cnt('잠재 고객'))}
+        ${chip('계약 고객', '계약 고객', cnt('계약 고객'))}
+        ${chip('보류', '보류', cnt('보류'))}
+        ${chip('포기', '포기', cnt('포기'))}
+      </div>
+      <div class="filter-row">
+        <label class="mini-select"><span>담당자</span><select id="aRep" aria-label="담당자 필터">${repSelectOptions(S.aRep || 'all', true, '전체 담당자', true)}</select></label>
+        <label class="mini-select"><span>업종</span><select id="aIndustry" aria-label="업종 필터">${industryOpts}</select></label>
+      </div>
+      <div id="accounts-results">${accountsResultsHtml()}</div>
     `;
   }
 
-  const isBlankLog = (l) => !l.title && !l.visit_date && !l.content && !l.account_id;
-  const activeLogs = () => S.logs.filter((l) => !isBlankLog(l));
-
+  /* ---------------- 방문·응대 ---------------- */
   function visitsView() {
     let logs = activeLogs();
     if (S.vFilter === '방문' || S.vFilter === '문의/통화') logs = logs.filter((l) => l.log_type === S.vFilter);
     else if (S.vFilter !== 'all') logs = logs.filter((l) => (l.process_status || '접수') === S.vFilter);
+    if (S.vRep === '__none__') logs = logs.filter((l) => !l.rep_name);
+    else if (S.vRep !== 'all') logs = logs.filter((l) => (l.rep_name || '') === S.vRep);
 
     const chip = (key, label, n) =>
       `<button class="chip ${S.vFilter === key ? 'active' : ''}" data-act="v-filter" data-filter="${key}">${label}${n != null ? ` <span class="n">${n}</span>` : ''}</button>`;
@@ -1037,6 +877,7 @@
               const t = (l.title || '').replace(/\s*(방문|문의|통화)\s*$/, '').trim();
               const showTitle = t && t !== (l.account_name || '').trim();
               const st = l.process_status || '접수';
+              const track = trackText(l);
               return `<div class="tl-item">
                 <span class="tl-rail"><span class="avatar ${st === '완료' ? 'done' : st === '취소' ? '' : 'warn'}">${ICON.calendar}</span></span>
                 <span class="tl-body">
@@ -1044,12 +885,14 @@
                     <span class="tl-top">
                       <span class="nm">${esc(nm)}</span>
                       ${pill(l.log_type || '방문', l.log_type === '문의/통화' ? 'b' : '')}
+                      ${l.rep_name ? repBadge(l.rep_name) : ''}
                     </span>
                     ${showTitle ? `<div class="tl-title">${esc(t)}</div>` : ''}
                     ${l.content ? `<div class="tl-content">${esc(l.content)}</div>` : ''}
                   </button>
                   <span class="tl-foot">
                     <button class="status-btn ${st === '완료' ? 'done' : st === '취소' ? 'skip' : ''}" data-act="cycle-status" data-id="${l.id}">${esc(st)}</button>
+                    ${track ? `<span class="tl-track">${esc(track)}</span>` : ''}
                   </span>
                 </span>
               </div>`;
@@ -1070,479 +913,356 @@
         ${chip('완료', '완료', base.filter((l) => l.process_status === '완료').length)}
         ${chip('취소', '취소', base.filter((l) => l.process_status === '취소').length)}
       </div>
+      <div class="filter-row single">
+        <label class="mini-select"><span>영업한 사람</span><select id="vRep" aria-label="영업한 사람 필터">${repSelectOptions(S.vRep || 'all', true, '전체 담당자', true)}</select></label>
+      </div>
       <div class="section" style="margin-top:8px">${body}</div>
     `;
   }
 
-  function salesView() {
-    const seg = `<div class="seg">
-      <button class="${S.salesView === 'sales' ? 'active' : ''}" data-act="sales-view" data-view="sales">매출</button>
-      <button class="${S.salesView === 'expenses' ? 'active' : ''}" data-act="sales-view" data-view="expenses">지출</button>
-      <button class="${S.salesView === 'contracts' ? 'active' : ''}" data-act="sales-view" data-view="contracts">계약</button>
-    </div>`;
+  /* ---------------- 이력(감사 로그) ---------------- */
+  const ACTION_LABEL = { create: '작성', update: '수정', delete: '삭제' };
+  const ACTION_ICON = { create: '+', update: '✎', delete: '🗑' };
+  const TARGET_LABEL = { account: '영업처', visit_log: '방문 기록', sales_rep: '담당자' };
 
-    if (S.salesView === 'contracts') {
-      const rows = S.contracts.length
-        ? S.contracts
-            .map(
-              (c) => `<button class="row" data-act="edit-contract" data-id="${c.id}">
-                <span class="avatar">${ICON.doc}</span>
-                <span class="body">
-                  <span class="name">${esc(c.contract_name || c.account_name || '계약')}</span>
-                  <span class="meta">${esc(c.account_name || '')}${c.contract_period ? ' · ' + esc(c.contract_period) : ''}${c.delivery_cycle ? ' · ' + esc(c.delivery_cycle) : ''}</span>
-                </span>
-                <span class="right">${pill(c.contract_status || '진행 중', c.contract_status === '완료' ? 'g' : 'b')}${ICON.chev}</span>
-              </button>`
-            )
-            .join('')
-        : `<div class="empty"><b>계약 없음</b>체결한 계약을 등록해 두세요</div>`;
-      return `${seg}<div class="list">${rows}</div>`;
+  function filteredActivity() {
+    let list = S.activity.slice();
+    if (S.hFilter !== 'all') list = list.filter((x) => x.action === S.hFilter);
+    if (S.hRep !== 'all') list = list.filter((x) => (x.actor_name || '') === S.hRep);
+    const q = S.hQ.trim().toLowerCase();
+    if (q) {
+      list = list.filter((x) =>
+        [x.target_name, x.summary, x.actor_name, x.target_type].filter(Boolean).join(' ').toLowerCase().includes(q)
+      );
     }
+    return list;
+  }
 
-    const ym = S.month || currMonth();
-    const list = monthSales(ym);
-    const expList = monthExpenses(ym);
-    const total = list.reduce((a, s) => a + (s.amount || 0), 0);
-    const expTotal = expList.reduce((a, s) => a + (s.amount || 0), 0);
-    const netProfit = total - expTotal;
-    const unpaidM = list.filter((s) => isUnpaidSale(s));
-    const unpaidSum = unpaidM.reduce((a, s) => a + saleRemaining(s), 0);
+  const snapRow = (label, valHtml) => `<div class="snap-row"><span class="snap-k">${esc(label)}</span><span class="snap-v">${valHtml}</span></div>`;
+  const snapValHtml = (v) => (v === '' || v === null || v === undefined ? '<span class="none">(없음)</span>' : esc(v));
 
-    const yr = ym.slice(0, 4);
-    let yearSalesSum = 0;
-    let yearExpSum = 0;
-    const monthGridCells = Array.from({ length: 12 }, (_, idx) => {
-      const mStr = String(idx + 1).padStart(2, '0');
-      const cellYm = `${yr}-${mStr}`;
-      const mSale = monthTotal(cellYm);
-      const mExp = monthExpenseTotal(cellYm);
-      yearSalesSum += mSale;
-      yearExpSum += mExp;
-      const mNet = mSale - mExp;
-      const hasData = mSale > 0 || mExp > 0;
-      const isCurr = cellYm === ym;
-      const cls = mNet < 0 ? 'neg' : mNet > 0 ? 'pos' : '';
-      const txt = hasData ? `${mNet < 0 ? '-' : ''}${won(Math.abs(mNet))}` : '—';
-      return `<button type="button" class="yr-cell ${isCurr ? 'on' : ''}" data-act="set-month" data-ym="${cellYm}">
-        <span class="ym-lbl">${idx + 1}월</span>
-        <span class="ym-val ${cls}">${txt}</span>
-      </button>`;
-    }).join('');
-    const yearNet = yearSalesSum - yearExpSum;
-    const yearNetCard = `<section class="card yr-card">
-      <div class="yr-head">
-        <span class="yr-title">${yr}년 1~12월 순이익</span>
-        <span class="yr-total ${yearNet < 0 ? 'neg' : 'pos'}">${yearNet < 0 ? '-' : ''}${won(Math.abs(yearNet))}원</span>
-      </div>
-      <div class="yr-grid">${monthGridCells}</div>
-      <button type="button" class="yr-acc-btn" data-act="open-account-monthly" data-year="${yr}">
-        <span>거래처별 월별 매출 보기</span>
-        ${ICON.chev}
-      </button>
-    </section>`;
+  function snapshotFieldsHtml(rec, displayKeys) {
+    if (!rec) return '';
+    const rows = [];
+    displayKeys.forEach((f) => {
+      const v = dispVal(f, rec[f]);
+      if (v === '') return;
+      rows.push(snapRow(FIELD_LABELS[f] || f, esc(v)));
+    });
+    if (!rows.length) return '<div class="snap-row"><span class="snap-v"><span class="none">기록된 값 없음</span></span></div>';
+    return rows.join('');
+  }
 
-    const monthCard = `<section class="card">
-        <div class="month">
-          <div class="mv">
-            <button data-act="month" data-delta="-1" aria-label="이전 달"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
-            <span class="m">${ym.slice(0, 4)}.${ym.slice(5)}</span>
-            <button data-act="month" data-delta="1" aria-label="다음 달"><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg></button>
-          </div>
-          <div class="sum"><span class="u">${S.salesView === 'expenses' ? expList.length : list.length}건</span></div>
-        </div>
-      </section>`;
-
-    if (S.salesView === 'expenses') {
-      return `${seg}
-        <div class="sales-layout">
-          <div class="sales-side">
-            ${monthCard}
-            <div class="mini-stats" style="margin-top:12px">
-              <div class="card mini"><div class="k">${monthLabel(ym)} 지출</div><div class="v red">${won(expTotal)}<span style="font-size:13px;font-weight:700;color:var(--red);opacity:.7">원</span></div></div>
-              <div class="card mini"><div class="k">${monthLabel(ym)} 순이익</div><div class="v ${netProfit < 0 ? 'red' : ''}">${won(netProfit)}<span style="font-size:13px;font-weight:700;color:${netProfit < 0 ? 'var(--red)' : 'var(--muted)'}">원</span></div></div>
-            </div>
-            ${yearNetCard}
-          </div>
-          <div class="sales-main">
-            <div class="section" style="margin-top:6px">
-              <div class="section-head"><h2>${monthLabel(ym)} 지출 내역 (매입대금)</h2><span class="more">${expList.length}건</span></div>
-              <div class="list">
-                ${
-                  expList.length
-                    ? expList
-                        .map(
-                          (s) => `<button class="row" data-act="edit-expense" data-id="${s.id}" style="align-items:flex-start">
-                            <span class="avatar warn">${ICON.money}</span>
-                            <span class="body" style="text-align:left">
-                              <span class="name">${esc(s.account_name || '물건 매입')}</span>
-                              <span class="meta">${shortDate(s.sale_date)} · ${esc(s.summary || '매입대금')}${s.quantity ? ' · ' + esc(s.quantity) : ''}${s.payment_method ? ' · ' + esc(s.payment_method) : ''}</span>
-                            </span>
-                            <span class="right" style="flex-direction:column;align-items:flex-end;gap:4px">
-                              <span class="amount red">-${won(s.amount)}<span style="font-size:12px;font-weight:700">원</span></span>
-                              ${ICON.chev}
-                            </span>
-                          </button>`
-                        )
-                        .join('')
-                    : `<div class="empty"><b>${monthLabel(ym)} 지출 없음</b>물건 매입대금을 등록해 보세요</div>`
-                }
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
+  function snapshotHtml(l) {
+    const snap = l.snapshot || null;
+    if (!snap) return '';
+    if (l.action === 'update') {
+      const changes = Array.isArray(snap.changes) ? snap.changes : [];
+      if (!changes.length) return '';
+      const rows = changes
+        .map((c) => snapRow(c.label || FIELD_LABELS[c.field] || c.field, `${snapValHtml(c.before)} → <span class="after">${c.after === '' || c.after == null ? '(없음)' : esc(c.after)}</span>`))
+        .join('');
+      return `<details class="act-snap"><summary>변경 내용 보기 (${changes.length}건)</summary><div class="snap-box">${rows}</div></details>`;
     }
+    if (l.action === 'create') {
+      const after = snap.after || {};
+      const keys = l.target_type === 'account' ? ACCOUNT_DISPLAY : l.target_type === 'visit_log' ? LOG_DISPLAY : REP_DISPLAY;
+      return `<details class="act-snap"><summary>등록 내용 보기</summary><div class="snap-box">${snapshotFieldsHtml(after, keys)}</div></details>`;
+    }
+    if (l.action === 'delete') {
+      const rec = snap.record || {};
+      const keys = l.target_type === 'account' ? ACCOUNT_DISPLAY : l.target_type === 'visit_log' ? LOG_DISPLAY : REP_DISPLAY;
+      let html = `<div class="snap-box">${snapshotFieldsHtml(rec, keys)}${snap.record && snap.record.created_by ? snapRow('작성자', esc(snap.record.created_by)) : ''}${snap.record && snap.record.updated_by ? snapRow('수정자', esc(snap.record.updated_by)) : ''}</div>`;
+      const rel = Array.isArray(snap.related_visit_logs) ? snap.related_visit_logs : [];
+      if (rel.length) {
+        html += `<div class="snap-related">함께 삭제된 방문 기록 ${rel.length}건</div>`;
+        html += rel
+          .map((r) => `<div class="snap-rel-item">${esc(r.visit_date || '날짜 없음')} · ${esc(r.title || r.log_type || '기록')}${r.rep_name ? ` · ${esc(r.rep_name)}` : ''}${r.content ? `<br>${esc(String(r.content).slice(0, 120))}` : ''}</div>`)
+          .join('');
+      }
+      return `<details class="act-snap"><summary>삭제된 내용 보기</summary>${html}</details>`;
+    }
+    return '';
+  }
 
-    return `${seg}
-      <div class="sales-layout">
-        <div class="sales-side">
-          ${monthCard}
-          <div class="mini-stats" style="margin-top:12px">
-            <button type="button" class="card mini mini-btn" data-act="open-sales-breakdown" data-ym="${ym}" data-mode="sales">
-              <div class="k k-row"><span>${monthLabel(ym)} 매출</span>${ICON.chev}</div>
-              <div class="v">${won(total)}<span style="font-size:13px;font-weight:700;color:var(--muted)">원</span></div>
-            </button>
-            <button type="button" class="card mini mini-btn" data-act="open-sales-breakdown" data-ym="${ym}" data-mode="unpaid">
-              <div class="k k-row"><span>미수 ${unpaidM.length}건</span>${ICON.chev}</div>
-              <div class="v red">${won(unpaidSum)}<span style="font-size:13px;font-weight:700;color:var(--red);opacity:.7">원</span></div>
-            </button>
-          </div>
-          <div class="mini-stats" style="margin-top:10px">
-            <div class="card mini"><div class="k">${monthLabel(ym)} 지출 (매입)</div><div class="v red">${won(expTotal)}<span style="font-size:13px;font-weight:700;color:var(--red);opacity:.7">원</span></div></div>
-            <div class="card mini"><div class="k">${monthLabel(ym)} 순이익</div><div class="v ${netProfit < 0 ? 'red' : ''}">${won(netProfit)}<span style="font-size:13px;font-weight:700;color:${netProfit < 0 ? 'var(--red)' : 'var(--muted)'}">원</span></div></div>
-          </div>
-          ${yearNetCard}
-        </div>
-        <div class="sales-main">
-          <div class="section" style="margin-top:6px">
-            <div class="section-head"><h2>${monthLabel(ym)} 매출 내역</h2><span class="more">${list.length}건</span></div>
-            <div class="list">
-              ${
-                list.length
-                  ? list
-                      .map((s) => {
-                        const paid = parsePaidAmount(s);
-                        const rem = saleRemaining(s);
-                        const isPart = s.payment_status === '일부 입금' && paid > 0 && rem > 0;
-                        return `<div class="row" style="align-items:flex-start">
-                          <button class="avatar ${isUnpaidSale(s) ? 'warn' : 'done'}" data-act="${S.accounts.find((a) => a.id === s.account_id) ? 'detail' : 'noop'}" data-id="${s.account_id || ''}">${ICON.money}</button>
-                          <button class="body" data-act="${S.accounts.find((a) => a.id === s.account_id) ? 'detail' : 'edit-sale'}" data-id="${s.account_id || s.id}" style="text-align:left">
-                            <span class="name">${esc(s.account_name || '이름 없음')}</span>
-                            <span class="meta">${shortDate(s.sale_date)} · ${esc(s.summary || '매출')}${s.payment_method ? ' · ' + esc(s.payment_method) : ''}${isPart ? ` · 입금 ${won(paid)}원` : ''}</span>
-                          </button>
-                          <span class="right" style="flex-direction:column;align-items:flex-end;gap:5px">
-                            <span class="amount">${won(s.amount)}<span style="font-size:12px;font-weight:700">원</span></span>
-                            ${isPart ? `<span style="font-size:11px;font-weight:700;color:var(--red);margin-top:-2px">미수 ${won(rem)}원</span>` : ''}
-                            <span style="display:flex;align-items:center;gap:4px">
-                              <button class="stmt-chip-btn" data-act="open-statement" data-id="${s.id}">명세서</button>
-                              <button class="status-btn ${saleStatusClass(s)}" data-act="toggle-paid" data-id="${s.id}">${esc(s.payment_status || '미수')}</button>
-                            </span>
-                          </span>
-                        </div>`;
-                      })
-                      .join('')
-                  : `<div class="empty"><b>${monthLabel(ym)} 매출 없음</b>매출을 등록해 보세요</div>`
-              }
-            </div>
+  function activityCard(l) {
+    const act = l.action || 'update';
+    return `
+      <article class="act-card act-${esc(act)}">
+        <div class="act-top">
+          <span class="act-icon">${ACTION_ICON[act] || '•'}</span>
+          <div class="act-main">
+            <div class="act-summary">${esc(l.summary || '')}</div>
+            <div class="act-meta">${esc(fmtDateTime(l.created_at))} · ${esc(ACTION_LABEL[act] || act)} · ${esc(TARGET_LABEL[l.target_type] || l.target_type || '')}${l.actor_name ? ` · 작업자 ${esc(l.actor_name)}` : ''}</div>
           </div>
         </div>
+        ${snapshotHtml(l)}
+      </article>`;
+  }
+
+  function historyResultsHtml() {
+    const list = filteredActivity();
+    const capped = S.activity.length >= 500 ? ' · 최근 500건 표시' : '';
+    return `
+      <div class="section" style="margin-top:10px">
+        <div class="section-head"><h2>이력<span class="count">${list.length}건</span></h2><span class="more">감사 로그${capped}</span></div>
+        ${
+          list.length
+            ? `<div>${list.map(activityCard).join('')}</div>`
+            : `<div class="list"><div class="empty"><b>${S.hFilter !== 'all' || S.hQ || S.hRep !== 'all' ? '조건에 맞는 이력 없음' : '아직 이력이 없어요'}</b>${S.hFilter !== 'all' || S.hQ || S.hRep !== 'all' ? '필터를 바꿔 보세요' : '영업처·방문 기록을 등록하거나 수정·삭제하면 여기에 누가 했는지 남습니다'}</div></div>`
+        }
+        <div class="history-note">이력은 작성·수정·삭제한 사람과 내용을 그대로 보관합니다. 이 화면에서는 수정·삭제할 수 없어요.</div>
       </div>
     `;
   }
 
-  function openAccountMonthlySales(year) {
-    let currYear = String(year || (S.month || currMonth()).slice(0, 4));
-    let q = '';
-    const renderBody = () => {
-      const ySales = realSales().filter((s) => String(s.sale_date || '').slice(0, 4) === currYear);
-      const accMap = new Map();
-      ySales.forEach((s) => {
-        const key = s.account_id || s.account_name || '기타';
-        if (!accMap.has(key)) {
-          accMap.set(key, {
-            account_id: s.account_id,
-            name: s.account_name || '이름 없음',
-            total: 0,
-            unpaid: 0,
-            count: 0,
-            months: Array(12).fill(0),
-          });
-        }
-        const g = accMap.get(key);
-        const amt = Number(s.amount || 0);
-        g.total += amt;
-        g.count += 1;
-        g.unpaid += saleRemaining(s);
-        const mIdx = Number(String(s.sale_date || '').slice(5, 7)) - 1;
-        if (mIdx >= 0 && mIdx < 12) g.months[mIdx] += amt;
-      });
-      const normQ = q.trim().toLowerCase();
-      const rows = [...accMap.values()]
-        .filter((g) => !normQ || g.name.toLowerCase().includes(normQ))
-        .sort((a, b) => b.total - a.total);
-      const yearSum = rows.reduce((a, g) => a + g.total, 0);
+  function historyView() {
+    const chip = (key, label, n) =>
+      `<button class="chip ${S.hFilter === key ? 'active' : ''}" data-act="h-filter" data-filter="${key}">${label}${n != null ? ` <span class="n">${n}</span>` : ''}</button>`;
+    const base = S.activity;
+    const actors = [];
+    base.forEach((x) => { if (x.actor_name && !actors.includes(x.actor_name)) actors.push(x.actor_name); });
+    S.reps.forEach((r) => { if (r.name && !actors.includes(r.name)) actors.push(r.name); });
+    if (S.hRep !== 'all' && !actors.includes(S.hRep)) actors.push(S.hRep);
+    const repOpts = `<option value="all" ${S.hRep === 'all' ? 'selected' : ''}>전체 작성자</option>` + actors.map((n) => `<option value="${esc(n)}" ${S.hRep === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
+    return `
+      <div class="search ${S.hQ ? 'filled' : ''}">
+        ${ICON.search}
+        <input id="hq" type="search" inputmode="search" placeholder="상호명·담당자·내용 검색" value="${esc(S.hQ)}">
+        <button class="clear" data-act="clear-hq" aria-label="지우기">×</button>
+      </div>
+      <div class="chips">
+        ${chip('all', '전체', base.length)}
+        ${chip('create', '작성', base.filter((x) => x.action === 'create').length)}
+        ${chip('update', '수정', base.filter((x) => x.action === 'update').length)}
+        ${chip('delete', '삭제', base.filter((x) => x.action === 'delete').length)}
+      </div>
+      <div class="filter-row single">
+        <label class="mini-select"><span>작성자</span><select id="hRep" aria-label="작성자 필터">${repOpts}</select></label>
+      </div>
+      <div id="history-results">${historyResultsHtml()}</div>
+    `;
+  }
 
-      const cardsHtml = rows.length
-        ? rows.map((g) => {
-            const hasAcc = !!S.accounts.find((a) => a.id === g.account_id);
-            const grid = g.months.map((mv, idx) => {
-              const mm = String(idx + 1).padStart(2, '0');
-              const ymStr = `${currYear}-${mm}`;
-              if (mv > 0) {
-                return `<button type="button" class="acm-cell has" data-act="open-sales-breakdown" data-ym="${ymStr}" data-mode="sales">
-                  <span class="acm-m">${idx + 1}월</span>
-                  <span class="acm-v">${won(mv)}</span>
-                </button>`;
-              }
-              return `<div class="acm-cell"><span class="acm-m">${idx + 1}월</span><span class="acm-v dim">—</span></div>`;
-            }).join('');
-            return `<div class="acm-card">
-              <div class="acm-head">
-                <button type="button" class="acm-name-btn" data-act="${hasAcc ? 'detail' : 'noop'}" data-id="${g.account_id || ''}">
-                  <span class="acm-name">${esc(g.name)}</span>
-                  <span class="acm-meta">${g.count}건${g.unpaid > 0 ? ` · 미수 ${won(g.unpaid)}원` : ' · 완납'}</span>
-                </button>
-                <div class="acm-total">${won(g.total)}<span>원</span></div>
-              </div>
-              <div class="acm-grid">${grid}</div>
-            </div>`;
-          }).join('')
-        : `<div class="empty" style="padding:28px 12px"><b>${currYear}년 매출 없음</b>${normQ ? '검색어와 맞는 거래처가 없어요' : '다른 연도를 확인해 보세요'}</div>`;
+  /* ---------------- 설정(담당자 관리) ---------------- */
+  function repUsage(name) {
+    const accounts = S.accounts.filter((a) => (a.rep_name || '') === name || a.created_by === name || a.updated_by === name).length;
+    const visits = S.logs.filter((l) => !isBlankLog(l) && ((l.rep_name || '') === name || l.created_by === name || l.updated_by === name)).length;
+    const logs = S.activity.filter((x) => x.actor_name === name || (x.target_type === 'sales_rep' && x.target_name === name)).length;
+    return { accounts, visits, logs, total: accounts + visits + logs };
+  }
 
+  function settingsView() {
+    const cur = S.reps.find((r) => r.name === S.rep);
+    const repRow = (r) => {
+      const isCur = r.name === S.rep;
       return `
-        <div class="acm-top">
-          <div class="acm-yr-nav">
-            <button type="button" class="icon-btn" id="acmPrevYr" aria-label="이전 연도">‹</button>
-            <b>${currYear}년</b>
-            <button type="button" class="icon-btn" id="acmNextYr" aria-label="다음 연도">›</button>
-          </div>
-          <div class="acm-sum">합계 <b>${won(yearSum)}원</b> (${rows.length}곳)</div>
-        </div>
-        <div class="search" style="margin:0 0 12px">
-          <input type="search" id="acmQuery" value="${esc(q)}" placeholder="거래처명 검색" autocomplete="off">
-        </div>
-        <div class="acm-list">${cardsHtml}</div>
-      `;
+        <div class="rep-row">
+          <span class="avatar ${r.active ? '' : 'off'}">${ICON.user}</span>
+          <button class="rep-body" data-act="edit-rep" data-id="${r.id}">
+            <span class="name">${esc(r.name)}${isCur ? ' <span class="pill b">현재 작업자</span>' : ''}${r.active ? '' : ' <span class="pill">비활성</span>'}</span>
+            <span class="meta">${[r.role || '영업', r.phone].filter(Boolean).map(esc).join(' · ')}</span>
+          </button>
+          <span class="rep-btns">
+            <button class="mini-btn" data-act="toggle-rep" data-id="${r.id}">${r.active ? '비활성' : '재활성'}</button>
+            <button class="mini-btn" data-act="edit-rep" data-id="${r.id}">수정</button>
+          </span>
+        </div>`;
     };
+    const list = S.reps.length
+      ? S.reps.map(repRow).join('')
+      : `<div class="empty"><b>등록된 담당자 없음</b>+ 담당자 버튼으로 영업하는 사람 이름을 등록하세요</div>`;
+    return `
+      <section class="card cw-card" style="margin-top:8px">
+        <div class="cw-label">현재 작업자 (내 이름)</div>
+        <div class="cw-name">${S.rep ? esc(S.rep) : '아직 선택 안 함'}</div>
+        <div class="cw-sub">${cur ? `${esc(cur.role || '영업')}${cur.phone ? ' · ' + esc(cur.phone) : ''}${cur.active ? '' : ' · 비활성'}` : '아래 담당자 목록에서 이름을 등록하고 선택하세요'}</div>
+        <button type="button" class="btn-primary" data-act="pick-worker">작업자 선택 / 변경</button>
+      </section>
 
+      <section class="section">
+        <div class="section-head">
+          <h2>담당자 관리<span class="count">${activeReps().length}명 활동 · 전체 ${S.reps.length}명</span></h2>
+        </div>
+        <div class="list rep-list">${list}</div>
+      </section>
+
+      <section class="section">
+        <div class="info">
+          <div class="settings-note">
+            · 앱 위쪽 <b>작업자</b> 배지에 지금 일하는 사람 이름이 표시됩니다.<br>
+            · 영업처·방문 기록을 <b>등록·수정·삭제</b>하면 작업자 이름으로 <b>이력</b>에 남습니다.<br>
+            · 이미 기록에 쓰인 담당자는 삭제할 수 없고 <b>비활성화</b>만 됩니다(과거 기록 보존).
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  /* ---------------- 작업자 선택 시트 ---------------- */
+  function openWorkerPicker() {
+    const active = activeReps();
+    const body = `
+      <p class="sheet-lead">영업처·방문 기록을 등록·수정·삭제할 때 <b>작성자 이름</b>으로 이력에 남습니다. 지금 일하는 분을 선택해 주세요.</p>
+      <div class="rep-pick-list">
+        ${
+          active.length
+            ? active
+                .map(
+                  (r) => `<button type="button" class="rep-pick ${r.name === S.rep ? 'on' : ''}" data-act="set-worker" data-name="${esc(r.name)}">
+                    <span class="rp-avatar">${esc(String(r.name || '?').slice(0, 1))}</span>
+                    <span class="rp-main"><b>${esc(r.name)}</b><span>${[r.role || '영업', r.phone].filter(Boolean).map(esc).join(' · ')}</span></span>
+                    ${r.name === S.rep ? '<span class="pill b">현재</span>' : ''}
+                  </button>`
+                )
+                .join('')
+            : `<div class="empty"><b>등록된 담당자가 없어요</b>아래에 이름을 먼저 등록해 주세요</div>`
+        }
+      </div>
+      <form id="quickRepForm" class="quick-rep">
+        <label>새 담당자 이름으로 바로 시작</label>
+        <div class="field-row">
+          <input name="name" placeholder="이름 (예: 김대연)" required>
+          <input name="phone" placeholder="연락처 (선택)">
+        </div>
+        <button type="submit" class="btn-secondary">이 이름으로 등록하고 작업자로 선택</button>
+      </form>
+    `;
     openSheet({
-      title: '거래처별 월별 매출',
-      key: `account-monthly-${currYear}`,
-      body: `<div id="acmWrap">${renderBody()}</div>`,
-      foot: `<button type="button" class="close-btn" style="margin-top:0" data-act="close-sheet">닫기</button>`,
+      title: '작업자 선택',
+      body,
       onMount: (wrap) => {
-        const host = wrap.querySelector('#acmWrap');
-        const rebind = () => {
-          const prevBtn = host.querySelector('#acmPrevYr');
-          const nextBtn = host.querySelector('#acmNextYr');
-          const qInp = host.querySelector('#acmQuery');
-          if (prevBtn) prevBtn.addEventListener('click', () => { currYear = String(Number(currYear) - 1); host.innerHTML = renderBody(); rebind(); });
-          if (nextBtn) nextBtn.addEventListener('click', () => { currYear = String(Number(currYear) + 1); host.innerHTML = renderBody(); rebind(); });
-          if (qInp) {
-            qInp.addEventListener('input', () => {
-              const pos = qInp.selectionStart;
-              q = qInp.value;
-              host.innerHTML = renderBody();
-              const nextInp = host.querySelector('#acmQuery');
-              if (nextInp) {
-                nextInp.focus();
-                try { nextInp.setSelectionRange(pos, pos); } catch (e) {}
-              }
-              rebind();
-            });
+        const form = wrap.querySelector('#quickRepForm');
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const name = (fd.get('name') || '').trim();
+          const phone = (fd.get('phone') || '').trim() || null;
+          if (!name) return toast('이름을 입력해 주세요');
+          const exists = S.reps.find((r) => r.name === name);
+          if (exists) {
+            if (!exists.active) return toast('비활성화된 담당자입니다. 설정에서 재활성화해 주세요');
+            return setWorker(exists.name);
           }
-        };
-        rebind();
+          try {
+            const created = await insertRow('sales_reps', { name, phone, role: '영업', active: true });
+            try {
+              await writeLog({
+                action: 'create',
+                target_type: 'sales_rep',
+                target_id: created && created.id,
+                target_name: name,
+                summary: `${name} 님이 담당자 [${name}] 님을 등록했습니다.`,
+                snapshot: { after: { name, role: '영업', phone: phone || '', active: true } },
+                actor: name,
+              });
+            } catch (le) {
+              toast('담당자 등록은 됐지만 이력 기록 실패: ' + le.message);
+            }
+            await loadAll();
+            setWorker(name);
+          } catch (err) {
+            toast('등록 실패: ' + err.message);
+          }
+        });
       },
     });
   }
 
-  function openSalesBreakdown({ ym, mode = 'sales' }) {
-    const targetYm = ym || S.month || currMonth();
-    const mLabel = `${targetYm.slice(0, 4)}.${targetYm.slice(5)} (${monthLabel(targetYm)})`;
-    const saleRowHtml = (s) => {
-      const hasAcc = !!S.accounts.find((a) => a.id === s.account_id);
-      const paid = parsePaidAmount(s);
-      const rem = saleRemaining(s);
-      const isPart = s.payment_status === '일부 입금' && paid > 0 && rem > 0;
-      const showUnpaidAmt = mode === 'unpaid' && isPart;
-      return `<div class="row" style="align-items:flex-start;padding-left:4px;padding-right:4px">
-        <button class="avatar ${isUnpaidSale(s) ? 'warn' : 'done'}" data-act="${hasAcc ? 'detail' : 'noop'}" data-id="${s.account_id || ''}">${ICON.money}</button>
-        <button class="body" data-act="${hasAcc ? 'detail' : 'edit-sale'}" data-id="${hasAcc ? s.account_id : s.id}" style="text-align:left">
-          <span class="name">${esc(s.account_name || '이름 없음')}</span>
-          <span class="meta">${shortDate(s.sale_date)} · ${esc(s.summary || '매출')}${s.payment_method ? ' · ' + esc(s.payment_method) : ''}${isPart ? ` · 입금 ${won(paid)}원` : ''}</span>
-        </button>
-        <span class="right" style="flex-direction:column;align-items:flex-end;gap:5px">
-          <span class="amount ${isUnpaidSale(s) ? 'red' : ''}">${won(showUnpaidAmt ? rem : s.amount)}<span style="font-size:12px;font-weight:700">원</span></span>
-          ${isPart ? `<span style="font-size:11px;font-weight:700;color:var(--muted);margin-top:-2px">${showUnpaidAmt ? `총 ${won(s.amount)}원` : `미수 ${won(rem)}원`}</span>` : ''}
-          <span style="display:flex;align-items:center;gap:4px">
-            <button class="stmt-chip-btn" data-act="open-statement" data-id="${s.id}">명세서</button>
-            <button class="status-btn ${saleStatusClass(s)}" data-act="toggle-paid" data-id="${s.id}">${esc(s.payment_status || '미수')}</button>
-          </span>
-        </span>
-      </div>`;
-    };
-
-    if (mode === 'unpaid') {
-      const monthAllSales = monthSales(targetYm);
-      const monthUnpaid = monthAllSales.filter((s) => isUnpaidSale(s));
-      const otherUnpaid = realSales()
-        .filter((s) => isUnpaidSale(s) && String(s.sale_date || '').slice(0, 7) !== targetYm)
-        .sort((a, b) => String(b.sale_date || '').localeCompare(String(a.sale_date || '')));
-      const allUnpaid = [...monthUnpaid, ...otherUnpaid];
-      const mSum = monthUnpaid.reduce((a, s) => a + saleRemaining(s), 0);
-      const oSum = otherUnpaid.reduce((a, s) => a + saleRemaining(s), 0);
-      const allSum = mSum + oSum;
-
-      const accSalesMap = new Map();
-      monthAllSales.forEach((s) => {
-        const key = s.account_id || s.account_name || '기타';
-        accSalesMap.set(key, (accSalesMap.get(key) || 0) + (s.amount || 0));
-      });
-      const byUnpaidMap = new Map();
-      allUnpaid.forEach((s) => {
-        const key = s.account_id || s.account_name || '기타';
-        if (!byUnpaidMap.has(key)) {
-          byUnpaidMap.set(key, {
-            account_id: s.account_id,
-            name: s.account_name || '이름 없음',
-            unpaidSum: 0,
-            unpaidCount: 0,
-            monthSalesSum: accSalesMap.get(key) || 0,
-          });
+  /* ---------------- 담당자 등록/수정 시트 ---------------- */
+  function openRepForm(id) {
+    const r = id ? S.reps.find((x) => x.id === id) : null;
+    const v = r || {};
+    const used = r ? repUsage(r.name) : { accounts: 0, visits: 0, logs: 0, total: 0 };
+    const body = `
+      <form id="repForm">
+        ${fieldHtml({ label: '이름', name: 'name', value: v.name || '', required: true, placeholder: '예) 김대연' })}
+        <div class="field-row">
+          ${fieldHtml({ label: '역할', name: 'role', type: 'select', value: v.role || '영업', options: ['영업', '관리', '대표', '기타'] })}
+          ${fieldHtml({ label: '연락처 (선택)', name: 'phone', type: 'tel', value: v.phone || '', placeholder: '010-0000-0000' })}
+        </div>
+        ${fieldHtml({ label: '활성 상태 (끄면 작업자 선택·드롭다운에서 숨김)', name: 'active', type: 'checkbox', value: v.active !== false })}
+        ${
+          r && used.total
+            ? `<div class="rep-del-note">이 담당자는 영업처 ${used.accounts}곳 · 방문기록 ${used.visits}건 · 이력 ${used.logs}건에 쓰여 있어서 삭제하거나 이름을 바꿀 수 없어요. 필요 없으면 '활성 상태'를 꺼서 비활성화하세요.</div>`
+            : ''
         }
-        const g = byUnpaidMap.get(key);
-        g.unpaidSum += saleRemaining(s);
-        g.unpaidCount += 1;
-      });
-      const byUnpaidAcc = [...byUnpaidMap.values()].sort((a, b) => b.unpaidSum - a.unpaidSum);
-
-      let body = `
-        <div class="bd-sum">
-          <span class="k">${monthLabel(targetYm)} 미수 ${monthUnpaid.length}건${otherUnpaid.length ? ` · 전체 ${allUnpaid.length}건` : ''}</span>
-          <span class="v red">${won(mSum)}원</span>
-        </div>
-      `;
-      if (byUnpaidAcc.length) {
-        body += `
-          <div class="bd-sec-title">영업처별 미수 (${byUnpaidAcc.length}곳 · 합계 ${won(allSum)}원)</div>
-          <div class="list" style="box-shadow:none;border:1px solid var(--line)">
-            ${byUnpaidAcc
-              .map((g) => {
-                const hasAcc = !!S.accounts.find((a) => a.id === g.account_id);
-                return `<button class="row" data-act="${hasAcc ? 'detail' : 'noop'}" data-id="${g.account_id || ''}" style="padding-left:10px;padding-right:10px">
-                  <span class="avatar warn">${ICON.store}</span>
-                  <span class="body" style="text-align:left">
-                    <span class="name">${esc(g.name)}</span>
-                    <span class="meta">미수 ${g.unpaidCount}건${g.monthSalesSum ? ` · ${monthLabel(targetYm)} 매출 ${won(g.monthSalesSum)}원` : ''}</span>
-                  </span>
-                  <span class="right">
-                    <span class="amount red">${won(g.unpaidSum)}<span style="font-size:12px;font-weight:700">원</span></span>
-                    ${hasAcc ? ICON.chev : ''}
-                  </span>
-                </button>`;
-              })
-              .join('')}
-          </div>
-        `;
-      }
-      if (monthUnpaid.length) {
-        body += `<div class="bd-sec-title">${monthLabel(targetYm)} 미수 상세 (${monthUnpaid.length}건)</div>
-          <div class="list" style="box-shadow:none;border:1px solid var(--line)">${monthUnpaid.map(saleRowHtml).join('')}</div>`;
-      } else {
-        body += `<div class="empty" style="padding:22px 12px"><b>${monthLabel(targetYm)} 미수 없음</b>이 달은 모두 입금 완료됐어요</div>`;
-      }
-      if (otherUnpaid.length) {
-        body += `<div class="bd-sec-title">다른 달 미수 상세 (${otherUnpaid.length}건 · ${won(oSum)}원 / 전체 합계 ${won(allSum)}원)</div>
-          <div class="list" style="box-shadow:none;border:1px solid var(--line)">${otherUnpaid.map(saleRowHtml).join('')}</div>`;
-      }
-      S.breakdown = { ym: targetYm, mode: 'unpaid' };
-      openSheet({
-        title: `${monthLabel(targetYm)} 미수 내역`,
-        body,
-        foot: `<button type="button" class="close-btn" style="margin-top:0" data-act="close-sheet">닫기</button>`,
-      });
-      return;
-    }
-
-    const list = monthSales(targetYm);
-    const total = list.reduce((a, s) => a + (s.amount || 0), 0);
-    const unpaid = list.filter((s) => isUnpaidSale(s));
-    const unpaidSum = unpaid.reduce((a, s) => a + saleRemaining(s), 0);
-
-    const byAccMap = new Map();
-    list.forEach((s) => {
-      const key = s.account_id || s.account_name || '기타';
-      if (!byAccMap.has(key)) {
-        byAccMap.set(key, { account_id: s.account_id, name: s.account_name || '이름 없음', sum: 0, unpaidSum: 0, count: 0, unpaid: 0 });
-      }
-      const g = byAccMap.get(key);
-      g.sum += s.amount || 0;
-      g.count += 1;
-      if (isUnpaidSale(s)) {
-        g.unpaid += 1;
-        g.unpaidSum += saleRemaining(s);
-      }
-    });
-    const byAcc = [...byAccMap.values()].sort((a, b) => b.sum - a.sum);
-
-    let body = `
-      <div class="bd-sum">
-        <span class="k">${mLabel} 매출 ${list.length}건${unpaid.length ? ` (미수 ${unpaid.length}건 · ${won(unpaidSum)}원)` : ''}</span>
-        <span class="v blue">${won(total)}원</span>
-      </div>
-    `;
-    if (list.length) {
-      body += `
-        <div class="bd-sec-title">영업처별 매출 · 미수 (${byAcc.length}곳)</div>
-        <div class="list" style="box-shadow:none;border:1px solid var(--line)">
-          ${byAcc
-            .map((g) => {
-              const hasAcc = !!S.accounts.find((a) => a.id === g.account_id);
-              return `<button class="row" data-act="${hasAcc ? 'detail' : 'noop'}" data-id="${g.account_id || ''}" style="padding-left:10px;padding-right:10px">
-                <span class="avatar ${g.unpaid ? 'warn' : 'done'}">${ICON.store}</span>
-                <span class="body" style="text-align:left">
-                  <span class="name">${esc(g.name)}</span>
-                  <span class="meta">${g.count}건${g.unpaid ? ` · 미수 ${g.unpaid}건 (${won(g.unpaidSum)}원)` : ' · 입금 완료'}</span>
-                </span>
-                <span class="right" style="flex-direction:column;align-items:flex-end;gap:2px">
-                  <span class="amount">${won(g.sum)}<span style="font-size:12px;font-weight:700">원</span></span>
-                  ${g.unpaidSum ? `<span style="font-size:11px;font-weight:700;color:var(--red)">미수 ${won(g.unpaidSum)}원</span>` : `<span style="font-size:11px;font-weight:600;color:var(--green)">완납</span>`}
-                </span>
-              </button>`;
-            })
-            .join('')}
-        </div>
-        <div class="bd-sec-title">상세 내역 (${list.length}건)</div>
-        <div class="list" style="box-shadow:none;border:1px solid var(--line)">
-          ${list.map(saleRowHtml).join('')}
-        </div>
-      `;
-    } else {
-      body += `<div class="empty" style="padding:28px 12px"><b>${monthLabel(targetYm)} 매출 없음</b>이 달에 등록된 매출이 없어요</div>`;
-    }
-    S.breakdown = { ym: targetYm, mode: 'sales' };
+      </form>`;
     openSheet({
-      title: `${monthLabel(targetYm)} 매출 내역`,
+      title: id ? '담당자 수정' : '담당자 등록',
       body,
-      foot: `<button type="button" class="close-btn" style="margin-top:0" data-act="close-sheet">닫기</button>`,
+      foot: `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">취소</button><button class="btn-primary" type="submit" form="repForm">${id ? '수정 저장' : '담당자 등록'}</button></div>${id && !used.total ? `<button type="button" class="danger-btn" data-act="del-rep" data-id="${id}">삭제</button>` : ''}`,
+      onMount: (wrap) => {
+        wrap.querySelector('#repForm').addEventListener('submit', async (e) => {
+          e.preventDefault();
+          if (!ensureWorker()) return;
+          const fd = new FormData(e.target);
+          const name = (fd.get('name') || '').trim();
+          const role = fd.get('role') || '영업';
+          const phone = (fd.get('phone') || '').trim() || null;
+          const active = !!fd.get('active');
+          if (!name) return toast('이름을 입력해 주세요');
+          const dup = S.reps.find((x) => x.name === name && x.id !== id);
+          if (dup) return toast('이미 등록된 담당자 이름입니다');
+          if (id) {
+            if (r && name !== r.name && used.total) return toast('이미 기록에 쓰인 담당자는 이름을 바꿀 수 없어요');
+            const before = { name: r.name || '', role: r.role || '', phone: r.phone || '', active: r.active !== false };
+            const after = { name, role, phone: phone || '', active };
+            const changes = diffFields(before, after, ['name', 'role', 'phone', 'active']);
+            if (!changes.length) { closeSheet(); toast('변경된 내용이 없어요'); return; }
+            let logErr = '';
+            try {
+              await patchRep(id, { name, role, phone, active });
+            } catch (err) {
+              toast('저장 실패: ' + err.message);
+              return;
+            }
+            try {
+              await writeLog({ action: 'update', target_type: 'sales_rep', target_id: id, target_name: name, summary: `${S.rep} 님이 담당자 [${name}] 정보를 수정했습니다.`, snapshot: { before, after, changes } });
+            } catch (le) { logErr = le.message; }
+            if (r && r.name !== name && S.rep === r.name) { S.rep = name; safeSet(WORKER_KEY, name); }
+            await loadAll();
+            closeSheet();
+            render();
+            toast(logErr ? `수정 완료 · 이력 기록 실패: ${logErr}` : '담당자 정보를 수정했어요');
+          } else {
+            let created;
+            try {
+              created = await insertRow('sales_reps', { name, role, phone, active });
+            } catch (err) {
+              toast('등록 실패: ' + err.message);
+              return;
+            }
+            let logErr = '';
+            try {
+              await writeLog({ action: 'create', target_type: 'sales_rep', target_id: created && created.id, target_name: name, summary: `${S.rep} 님이 담당자 [${name}] 님을 등록했습니다.`, snapshot: { after: { name, role, phone: phone || '', active } } });
+            } catch (le) { logErr = le.message; }
+            await loadAll();
+            closeSheet();
+            render();
+            toast(logErr ? `등록 완료 · 이력 기록 실패: ${logErr}` : `${name} 님을 담당자로 등록했어요`);
+          }
+        });
+      },
     });
   }
 
+  /* ---------------- 탭 렌더 ---------------- */
   function render() {
     renderTopbar();
     const html =
-      S.tab === 'home'
-        ? homeView()
-        : S.tab === 'customers'
-          ? clientsView()
-          : S.tab === 'accounts'
-            ? accountsView()
-            : S.tab === 'visits'
-              ? visitsView()
-              : salesView();
-    view.innerHTML = html;
+      S.tab === 'map'
+        ? mapView()
+        : S.tab === 'accounts'
+          ? accountsView()
+          : S.tab === 'visits'
+            ? visitsView()
+            : S.tab === 'history'
+              ? historyView()
+              : settingsView();
+    view.innerHTML = workerBannerHtml() + html;
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === S.tab));
+
     const q = $('#q');
     if (q) {
       q.addEventListener('input', (e) => {
@@ -1568,22 +1288,22 @@
         S.hQ = e.target.value;
         const box = hq.closest('.search');
         if (box) box.classList.toggle('filled', !!S.hQ);
-        const res = $('#home-body');
-        if (res) res.innerHTML = homeBodyHtml();
+        const res = $('#history-results');
+        if (res) res.innerHTML = historyResultsHtml();
       });
     }
-    const cq = $('#cq');
-    if (cq) {
-      cq.addEventListener('input', (e) => {
-        S.cQ = e.target.value;
-        const box = cq.closest('.search');
-        if (box) box.classList.toggle('filled', !!S.cQ);
-        const res = $('#clients-results');
-        if (res) res.innerHTML = clientsResultsHtml();
-      });
-    }
-    window.scrollTo(0, window.scrollY);
-    if (S.tab === 'accounts' && S.aView === 'map') initAccountsMap();
+    const bindSelect = (sel, key) => {
+      const el = $(sel);
+      if (el) el.addEventListener('change', (e) => { S[key] = e.target.value; render(); });
+    };
+    bindSelect('#mRep', 'mRep');
+    bindSelect('#mStatus', 'mStatus');
+    bindSelect('#aRep', 'aRep');
+    bindSelect('#aIndustry', 'aIndustry');
+    bindSelect('#vRep', 'vRep');
+    bindSelect('#hRep', 'hRep');
+
+    if (S.tab === 'map') initAccountsMap();
   }
 
   /* ---------------- 시트 ---------------- */
@@ -1597,7 +1317,7 @@
       sheetStack.push(currSheetSpec);
       if (sheetStack.length > 15) sheetStack.shift();
     }
-    currSheetSpec = { title, body, foot, onMount, className, key, detailId: S.detailId, breakdown: S.breakdown ? { ...S.breakdown } : null };
+    currSheetSpec = { title, body, foot, onMount, className, key, detailId: S.detailId };
     const canBack = sheetStack.length > 0;
     closeSheet(true, true);
     const wrap = document.createElement('div');
@@ -1632,7 +1352,6 @@
     }
     const prev = sheetStack.pop();
     S.detailId = prev.detailId || null;
-    S.breakdown = prev.breakdown ? { ...prev.breakdown } : null;
     openSheet({ ...prev, _fromBack: true });
   }
   function closeSheet(instant, keepStack = false) {
@@ -1643,7 +1362,6 @@
     if (!sheetEl) return;
     if (!instant && !keepStack) {
       S.detailId = null;
-      S.breakdown = null;
     }
     const el = sheetEl;
     sheetEl = null;
@@ -1684,34 +1402,25 @@
     return `<div class="field"><label for="${id}">${esc(label)}${required ? ' *' : ''}</label>${input}${hint ? `<div class="hint">${esc(hint)}</div>` : ''}</div>`;
   };
 
-  const accountOptions = (selected) =>
-    `<option value="">선택</option>` +
-    S.accounts
-      .slice()
-      .sort((a, b) => a.name.localeCompare(b.name, 'ko'))
-      .map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.name)}</option>`)
-      .join('');
-
   /* ----- 영업처 상세 ----- */
   function openDetail(id) {
     const a = S.accounts.find((x) => x.id === id);
     if (!a) return;
     S.detailId = id;
-    const logs = S.logs.filter((l) => l.account_id === a.id);
-    const sales = realSales().filter((s) => s.account_id === a.id);
-    const contracts = S.contracts.filter((c) => c.account_id === a.id);
-    const unpaid = sales.filter((s) => isUnpaidSale(s)).reduce((x, s) => x + saleRemaining(s), 0);
+    const logs = S.logs.filter((l) => l.account_id === a.id && !isBlankLog(l));
     const d = daysAgo(a);
-
     const infoRow = (k, v, extra = '') => (v ? `<div class="info-row"><span class="k">${k}</span><span class="v ${extra}">${v}</span></div>` : '');
+    const createdStr = a.created_by || a.created_at ? `${esc(a.created_by || '—')}${a.created_at ? ` · ${esc(fmtDateTime(a.created_at))}` : ''}` : '';
+    const updatedStr = a.updated_by || a.updated_at ? `${esc(a.updated_by || '—')}${a.updated_at ? ` · ${esc(fmtDateTime(a.updated_at))}` : ''}` : '';
+    const coords = getAccountCoords(a);
 
     const body = `
       <div class="detail-head">
         <h2>${esc(a.name)}</h2>
         <div class="tags">
-          ${a.status ? pill(a.status, statusTone(a.status)) : ''}
-          ${unpaid ? pill('미수 ' + money(unpaid), 'r') : ''}
-          ${a.contact_alert ? pill(a.contact_alert, 'a') : ''}
+          ${pill(normStatus(a.status), statusTone(a.status))}
+          ${a.rep_name ? repBadge(a.rep_name) : repBadgeNone()}
+          ${coords ? `<button type="button" class="rep-badge" style="border:0" data-act="show-on-map" data-id="${a.id}">📍 지도에서 보기</button>` : ''}
         </div>
       </div>
       ${
@@ -1721,7 +1430,8 @@
           : ''
       }
       <div class="info" style="margin-top:${a.phone ? '12px' : '0'}">
-        ${infoRow('전화번호', a.phone)}
+        ${infoRow('전화번호', esc(a.phone))}
+        ${infoRow('영업 담당자', a.rep_name ? esc(a.rep_name) : '미지정')}
         ${infoRow('지역', esc(a.region))}
         ${infoRow('업종', esc(a.industry))}
         ${infoRow('주소', a.address ? `${esc(a.address)} <a href="${naverMapUrl(a)}" target="_blank" rel="noopener" style="color:var(--blue);font-weight:700;margin-left:6px;text-decoration:none">네이버지도 ↗</a>` : `<a href="${naverMapUrl(a)}" target="_blank" rel="noopener" style="color:var(--blue);font-weight:700;text-decoration:none">네이버지도로 찾기 ↗</a>`)}
@@ -1729,78 +1439,39 @@
         ${infoRow('대표자', esc(a.ceo_name))}
         ${infoRow('유입경로', esc(a.source))}
         ${infoRow('현재 거래처', esc(a.current_supplier))}
-        ${infoRow('현재 단가', esc(a.current_price), 'num')}
+        ${infoRow('숙주 단가', esc(fmtPrice(a.mung_price)), 'num')}
+        ${infoRow('콩나물 단가', esc(fmtPrice(a.bean_price)), 'num')}
+        ${infoRow('현재 단가(기존 거래처)', esc(fmtPrice(a.current_price)), 'num')}
+        ${infoRow('단가 메모', esc(a.price_note))}
         ${infoRow('샘플 반응', esc(a.sample_reaction))}
         ${infoRow('마지막 방문', a.last_visit_date ? `${longDate(a.last_visit_date)}${d != null ? ` · ${d}일 전` : ''}` : '')}
         ${infoRow('다음 연락일', a.next_contact_date ? longDate(a.next_contact_date) : '')}
-        ${infoRow('영업일', a.sales_date ? longDate(a.sales_date) : '')}
-        ${infoRow('총 매출 메모', esc(stripBizNo(a.total_sales_note)))}
+        ${infoRow('메모', esc(stripBizNo(a.total_sales_note)))}
+        ${infoRow('작성', createdStr)}
+        ${infoRow('최근 수정', updatedStr)}
       </div>
 
       <section class="section">
-        <div class="section-head"><h2>방문·응대<span class="count">${logs.filter((l) => !isBlankLog(l)).length}</span></h2>
+        <div class="section-head"><h2>방문·응대<span class="count">${logs.length}</span></h2>
           <button class="more" data-act="add-visit" data-account="${a.id}">+ 기록</button></div>
         <div class="list">
           ${
-            logs.filter((l) => !isBlankLog(l)).length
+            logs.length
               ? logs
-                  .filter((l) => !isBlankLog(l))
-                  .map(
-                    (l) => `<button class="row" data-act="edit-visit" data-id="${l.id}">
+                  .map((l) => {
+                    const track = trackText(l);
+                    return `<button class="row" data-act="edit-visit" data-id="${l.id}">
                       <span class="avatar">${ICON.calendar}</span>
                       <span class="body"><span class="name">${esc(l.title || l.log_type || '기록')}</span>
-                      <span class="meta">${longDate(l.visit_date)} · ${esc(l.log_type || '')}${l.content ? ' · ' + esc(l.content.slice(0, 20)) : ''}</span></span>
+                      <span class="meta">${longDate(l.visit_date)} · ${esc(l.log_type || '')}${l.rep_name ? ' · ' + esc(l.rep_name) : ''}${l.content ? ' · ' + esc(l.content.slice(0, 20)) : ''}${track ? ' · ' + esc(track) : ''}</span></span>
                       <span class="right">${pill(l.process_status || '접수', l.process_status === '완료' ? 'g' : l.process_status === '취소' ? '' : 'b')}</span>
-                    </button>`
-                  )
+                    </button>`;
+                  })
                   .join('')
               : `<div class="empty">기록 없음</div>`
           }
         </div>
       </section>
-
-      <section class="section">
-        <div class="section-head"><h2>매출<span class="count">${sales.length}</span></h2>
-          <button class="more" data-act="add-sale" data-account="${a.id}">+ 매출</button></div>
-        <div class="list">
-          ${
-            sales.length
-              ? sales
-                  .map((s) => {
-                    const paid = parsePaidAmount(s);
-                    const rem = saleRemaining(s);
-                    const isPart = s.payment_status === '일부 입금' && paid > 0 && rem > 0;
-                    return `<div class="row">
-                      <span class="avatar ${isUnpaidSale(s) ? 'warn' : 'done'}">${ICON.money}</span>
-                      <button class="body" style="text-align:left" data-act="edit-sale" data-id="${s.id}">
-                        <span class="name">${won(s.amount)}원</span>
-                        <span class="meta">${shortDate(s.sale_date)} · ${esc(s.summary || '매출')}${isPart ? ` · 입금 ${won(paid)} / 미수 ${won(rem)}원` : ''}</span>
-                      </button>
-                      <span class="right" style="gap:4px"><button class="stmt-chip-btn" data-act="open-statement" data-id="${s.id}">명세서</button><button class="status-btn ${saleStatusClass(s)}" data-act="toggle-paid" data-id="${s.id}">${esc(s.payment_status || '미수')}</button></span>
-                    </div>`;
-                  })
-                  .join('')
-              : `<div class="empty">매출 없음</div>`
-          }
-        </div>
-      </section>
-
-      ${
-        contracts.length
-          ? `<section class="section">
-              <div class="section-head"><h2>계약<span class="count">${contracts.length}</span></h2><span class="more"></span></div>
-              <div class="list">${contracts
-                .map(
-                  (c) => `<button class="row" data-act="edit-contract" data-id="${c.id}">
-                    <span class="avatar">${ICON.doc}</span>
-                    <span class="body"><span class="name">${esc(c.contract_name || '계약')}</span>
-                    <span class="meta">${esc(c.contract_period || '')} ${esc(c.delivery_cycle || '')}</span></span>
-                    <span class="right">${pill(c.contract_status || '진행 중', 'b')}</span></button>`
-                )
-                .join('')}</div>
-            </section>`
-          : ''
-      }
 
       <section class="section">
         <div class="quick">
@@ -1818,35 +1489,50 @@
   function openAccountForm(id, prefill = null) {
     const a = id ? S.accounts.find((x) => x.id === id) : null;
     const v = a || prefill || {};
+    const repOpts =
+      `<option value="">미지정</option>` +
+      (() => {
+        const names = activeReps().map((r) => r.name);
+        const cur = v.rep_name || (!id ? S.rep || '' : '');
+        if (cur && !names.includes(cur)) names.push(cur);
+        return names.map((n) => `<option value="${esc(n)}" ${cur === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
+      })();
+    const statusOpts = STATUSES.map((s) => `<option value="${esc(s)}" ${normStatus(v.status) === s ? 'selected' : ''}>${esc(s)}</option>`).join('');
     const body = `
       <form id="accountForm">
         ${fieldHtml({ label: '업체명', name: 'name', value: v.name || '', required: true, placeholder: '예) 우리마트 본점' })}
-        ${fieldHtml({ label: '영업 상태', name: 'status', type: 'select', value: v.status === '보류·포기' ? '보류' : (v.status || '방문한 곳'), options: ['방문한 곳', '잠재 고객', '계약 고객', '보류', '포기'] })}
+        <div class="field-row">
+          ${fieldHtml({ label: '영업 상태', name: 'status', type: 'select', value: normStatus(v.status), options: statusOpts })}
+          ${fieldHtml({ label: '영업 담당자', name: 'rep_name', type: 'select', value: v.rep_name || (!id ? S.rep || '' : ''), options: repOpts })}
+        </div>
         <div class="field-row">
           ${fieldHtml({ label: '지역', name: 'region', value: v.region || '', placeholder: '예) 도마동' })}
           ${fieldHtml({ label: '업종', name: 'industry', value: v.industry || '', placeholder: '예) 정육점' })}
         </div>
         ${fieldHtml({ label: '전화번호', name: 'phone', type: 'tel', value: v.phone || '', placeholder: '010-0000-0000' })}
         ${fieldHtml({ label: '주소', name: 'address', value: v.address || '', placeholder: '도로명 주소' })}
-        ${fieldHtml({ label: '사업자등록번호', name: 'biz_no', value: getAccountBizNo(v), placeholder: '000-00-00000' })}
         <div class="field-row">
+          ${fieldHtml({ label: '사업자등록번호', name: 'biz_no', value: getAccountBizNo(v), placeholder: '000-00-00000' })}
           ${fieldHtml({ label: '대표자명', name: 'ceo_name', value: v.ceo_name || '' })}
-          ${fieldHtml({ label: '유입경로', name: 'source', value: v.source || '', placeholder: '방문영업' })}
         </div>
         <div class="field-row">
+          ${fieldHtml({ label: '유입경로', name: 'source', value: v.source || '', placeholder: '방문영업' })}
           ${fieldHtml({ label: '현재 거래처', name: 'current_supplier', value: v.current_supplier || '', placeholder: '예) 거래처명' })}
-          ${fieldHtml({ label: '현재 단가', name: 'current_price', value: v.current_price || '', placeholder: '₩9,500' })}
         </div>
-        ${fieldHtml({ label: '샘플', name: 'sample_reaction', value: v.sample_reaction || '', placeholder: '반응 좋음 / 전달함 / 사용 전' })}
+        <div class="field-row">
+          ${fieldHtml({ label: '숙주 단가', name: 'mung_price', value: v.mung_price || '', placeholder: '예) 1박스 8,000원' })}
+          ${fieldHtml({ label: '콩나물 단가', name: 'bean_price', value: v.bean_price || '', placeholder: '예) 1박스 6,000원' })}
+        </div>
+        <div class="field-row">
+          ${fieldHtml({ label: '현재 단가(기존 거래처)', name: 'current_price', value: v.current_price || '', placeholder: '예) 9,500원' })}
+          ${fieldHtml({ label: '샘플 반응', name: 'sample_reaction', value: v.sample_reaction || '', placeholder: '반응 좋음 / 전달함' })}
+        </div>
+        ${fieldHtml({ label: '단가 메모', name: 'price_note', value: v.price_note || '', placeholder: '예) 5kg 기준, 거래처별 협의 단가' })}
         <div class="field-row">
           ${fieldHtml({ label: '마지막 방문일', name: 'last_visit_date', type: 'date', value: v.last_visit_date || '' })}
           ${fieldHtml({ label: '다음 연락일', name: 'next_contact_date', type: 'date', value: v.next_contact_date || '' })}
         </div>
-        <div class="field-row">
-          ${fieldHtml({ label: '영업일', name: 'sales_date', type: 'date', value: v.sales_date || todayISO() })}
-          ${fieldHtml({ label: '총 매출 메모', name: 'total_sales_note', value: stripBizNo(v.total_sales_note), placeholder: '예) 거래 메모' })}
-        </div>
-        ${fieldHtml({ label: '연락 알림', name: 'contact_alert', type: 'checkbox', value: !!v.contact_alert })}
+        ${fieldHtml({ label: '메모', name: 'total_sales_note', value: stripBizNo(v.total_sales_note), placeholder: '예) 거래 메모, 방문 시 특이사항' })}
       </form>`;
     openSheet({
       title: id ? '영업처 수정' : '새 영업처',
@@ -1855,44 +1541,68 @@
       onMount: (wrap) => {
         wrap.querySelector('#accountForm').addEventListener('submit', async (e) => {
           e.preventDefault();
+          if (!ensureWorker()) return;
           const fd = new FormData(e.target);
-          const row = {
-            name: (fd.get('name') || '').trim(),
-            status: fd.get('status') || null,
-            possibility: v.possibility || null,
-            region: fd.get('region') || null,
-            industry: fd.get('industry') || null,
-            phone: fd.get('phone') || null,
-            address: fd.get('address') || null,
-            ceo_name: fd.get('ceo_name') || null,
-            source: fd.get('source') || null,
-            current_supplier: fd.get('current_supplier') || null,
-            current_price: fd.get('current_price') || null,
-            sample_reaction: fd.get('sample_reaction') || null,
-            last_visit_date: fd.get('last_visit_date') || null,
-            next_contact_date: fd.get('next_contact_date') || null,
-            sales_date: fd.get('sales_date') || null,
-            contact_alert: fd.get('contact_alert') ? '⏰ 연락 필요' : null,
-          };
-          if (!row.name) return toast('업체명을 입력해 주세요');
-          const oldAddr = (v.address || '').trim();
-          const newAddr = (row.address || '').trim();
+          const name = (fd.get('name') || '').trim();
+          if (!name) return toast('업체명을 입력해 주세요');
+          const oldAddr = String(v.address || '').trim();
+          const newAddr = String(fd.get('address') || '').trim();
           let coords = getAccountCoords(v) || (prefill && prefill.lat && prefill.lng ? { lat: Number(prefill.lat), lng: Number(prefill.lng) } : null);
+          const btn = wrap.querySelector('button[type="submit"]');
           if (newAddr && (newAddr !== oldAddr || !coords)) {
-            const btn = wrap.querySelector('button[type="submit"]');
             if (btn) { btn.disabled = true; btn.textContent = '위치 찾는 중...'; }
             coords = await geocodeAddress(newAddr);
           } else if (!newAddr) {
             coords = null;
           }
-          row.total_sales_note = packAccountNote(fd.get('total_sales_note'), fd.get('biz_no'), coords);
+          if (btn) { btn.disabled = false; btn.textContent = id ? '수정 저장' : '영업처 등록'; }
+          const val = (k) => { const s = (fd.get(k) || '').trim(); return s || null; };
+          const row = {
+            name,
+            status: fd.get('status') || '방문한 곳',
+            rep_name: (fd.get('rep_name') || '').trim() || null,
+            region: val('region'),
+            industry: val('industry'),
+            phone: val('phone'),
+            address: newAddr || null,
+            ceo_name: val('ceo_name'),
+            source: val('source'),
+            current_supplier: val('current_supplier'),
+            current_price: val('current_price'),
+            mung_price: val('mung_price'),
+            bean_price: val('bean_price'),
+            price_note: val('price_note'),
+            sample_reaction: val('sample_reaction'),
+            last_visit_date: fd.get('last_visit_date') || null,
+            next_contact_date: fd.get('next_contact_date') || null,
+            total_sales_note: packAccountNote(fd.get('total_sales_note'), fd.get('biz_no'), coords),
+          };
+          const nowIso = new Date().toISOString();
+          let logErr = '';
           try {
-            if (id) await patchAccount(id, row);
-            else await createRow('accounts', row);
+            if (id) {
+              const before = pickFields(v, ACCOUNT_FIELDS);
+              const after = pickFields(row, ACCOUNT_FIELDS);
+              const changes = diffFields(before, after, ACCOUNT_FIELDS);
+              if (!changes.length) {
+                closeSheet();
+                toast('변경된 내용이 없어요');
+                return;
+              }
+              await patchAccount(id, { ...row, updated_by: S.rep, updated_at: nowIso });
+              try {
+                await writeLog({ action: 'update', target_type: 'account', target_id: id, target_name: row.name, summary: `${S.rep} 님이 [${row.name}] 영업처를 수정했습니다.`, snapshot: { before, after, changes } });
+              } catch (le) { logErr = le.message; }
+            } else {
+              const created = await insertRow('accounts', { ...row, created_by: S.rep, updated_at: nowIso });
+              try {
+                await writeLog({ action: 'create', target_type: 'account', target_id: created && created.id, target_name: row.name, summary: `${S.rep} 님이 [${row.name}] 영업처를 등록했습니다.`, snapshot: { after: pickFields(row, ACCOUNT_FIELDS) } });
+              } catch (le) { logErr = le.message; }
+            }
             await loadAll();
             closeSheet();
             render();
-            toast(id ? '수정했어요' : '영업처를 등록했어요');
+            toast(logErr ? `저장 완료 · 이력 기록 실패: ${logErr}` : id ? '수정했어요' : '영업처를 등록했어요');
           } catch (err) {
             toast('저장 실패: ' + err.message);
           }
@@ -1945,7 +1655,7 @@
           .map(
             (a) => `<button type="button" class="acc-pick-opt ${hidden.value === a.id ? 'on' : ''}" data-pick-id="${a.id}">
               <span class="nm">${esc(a.name)}</span>
-              <span class="mt">${[a.region, a.industry, a.status].filter(Boolean).map(esc).join(' · ')}</span>
+              <span class="mt">${[a.region, a.industry, normStatus(a.status)].filter(Boolean).map(esc).join(' · ')}</span>
             </button>`
           )
           .join('');
@@ -1954,9 +1664,7 @@
     };
 
     qInput.addEventListener('focus', () => {
-      if (hidden.value) {
-        qInput.select();
-      }
+      if (hidden.value) qInput.select();
       renderList(hidden.value ? '' : qInput.value);
     });
 
@@ -1998,15 +1706,24 @@
     const l = id ? S.logs.find((x) => x.id === id) : null;
     const v = l || {};
     const accId = accountId || v.account_id || '';
+    const curRep = v.rep_name || S.rep || '';
+    const repOpts = (() => {
+      const names = activeReps().map((r) => r.name);
+      if (curRep && !names.includes(curRep)) names.unshift(curRep);
+      return `<option value="">미지정</option>` + names.map((n) => `<option value="${esc(n)}" ${curRep === n ? 'selected' : ''}>${esc(n)}</option>`).join('');
+    })();
     const body = `
       <form id="visitForm">
         ${accountPickerHtml(accId)}
+        <div class="field-row">
+          ${fieldHtml({ label: '영업한 사람', name: 'rep_name', type: 'select', value: curRep, options: repOpts })}
+          ${fieldHtml({ label: '날짜', name: 'visit_date', type: 'date', value: v.visit_date || todayISO() })}
+        </div>
         ${fieldHtml({ label: '제목', name: 'title', value: v.title || '', placeholder: '예) 우리마트 방문' })}
         <div class="field-row">
-          ${fieldHtml({ label: '날짜', name: 'visit_date', type: 'date', value: v.visit_date || todayISO() })}
           ${fieldHtml({ label: '유형', name: 'log_type', type: 'select', value: v.log_type || '방문', options: ['방문', '문의/통화', '기타'] })}
+          ${fieldHtml({ label: '처리 상태', name: 'process_status', type: 'select', value: v.process_status || '접수', options: ['접수', '완료', '취소'] })}
         </div>
-        ${fieldHtml({ label: '처리 상태', name: 'process_status', type: 'select', value: v.process_status || '접수', options: ['접수', '완료', '취소'] })}
         ${fieldHtml({ label: '내용', name: 'content', type: 'textarea', value: v.content || '', placeholder: '상대 반응, 요청사항, 다음에 할 일' })}
         ${fieldHtml({ label: '영업처 마지막 방문일도 이 날짜로 바꾸기', name: 'sync_visit', type: 'checkbox', value: false })}
       </form>`;
@@ -2018,861 +1735,83 @@
         bindAccountPicker(wrap);
         wrap.querySelector('#visitForm').addEventListener('submit', async (e) => {
           e.preventDefault();
+          if (!ensureWorker()) return;
           const fd = new FormData(e.target);
           const aid = fd.get('account_id') || null;
           const acc = S.accounts.find((x) => x.id === aid);
           const row = {
             account_id: aid,
             account_name: acc ? acc.name : null,
+            rep_name: fd.get('rep_name') || null,
             title: fd.get('title') || null,
             visit_date: fd.get('visit_date') || null,
             log_type: fd.get('log_type') || null,
             process_status: fd.get('process_status') || null,
             content: fd.get('content') || null,
           };
+          const nowIso = new Date().toISOString();
+          const tname = row.account_name || row.title || '방문 기록';
+          let logErr = '';
           try {
-            if (id) await patchLog(id, row);
-            else await createRow('visit_logs', row);
-            if (fd.get('sync_visit') && aid && row.visit_date) {
-              await patchAccount(aid, { last_visit_date: row.visit_date });
-            }
-            await loadAll();
-            closeSheet();
-            render();
-            toast('기록을 저장했어요');
-          } catch (err) {
-            toast('저장 실패: ' + err.message);
-          }
-        });
-      },
-    });
-  }
-
-  /* ----- 매출 폼 ----- */
-  function openSaleForm({ id, accountId } = {}) {
-    const s = id ? S.sales.find((x) => x.id === id) : null;
-    const v = s || {};
-    const accId = accountId || v.account_id || '';
-    let lineItems = s ? parseSaleItems(s) : [{ name: '', spec: '', qty: 1, unitPrice: '', amount: '', note: '' }];
-
-    const renderItemRows = () => lineItems.map((it, idx) => `
-      <div class="item-card" data-idx="${idx}">
-        <div class="item-card-top">
-          <span class="num-badge">${idx + 1}</span>
-          <input type="text" data-k="name" value="${esc(it.name)}" placeholder="품목명 (예: 숙주 1박스)">
-          ${lineItems.length > 1 ? `<button type="button" class="item-del" data-del-idx="${idx}" aria-label="품목 삭제">×</button>` : ''}
-        </div>
-        <div class="item-grid2">
-          <div><div class="item-sub-lbl">규격 / 단위</div><input type="text" data-k="spec" value="${esc(it.spec)}" placeholder="예: 5kg, 1포대"></div>
-          <div><div class="item-sub-lbl">수량</div><input type="number" step="any" data-k="qty" value="${esc(it.qty)}" placeholder="1"></div>
-        </div>
-        <div class="item-grid2">
-          <div><div class="item-sub-lbl">단가(원)</div><input type="number" step="1" data-k="unitPrice" value="${esc(it.unitPrice)}" placeholder="0"></div>
-          <div><div class="item-sub-lbl">금액(원)</div><input type="number" step="1" data-k="amount" value="${esc(it.amount)}" placeholder="0"></div>
-        </div>
-      </div>`).join('');
-
-    const body = `
-      <form id="saleForm">
-        ${accountPickerHtml(accId)}
-        <div id="recentItemsBox" class="recent-items-box" style="display:none"></div>
-        <div class="items-box">
-          <div class="items-head">
-            <label>품목 내역 (거래명세서 연동)</label>
-            <button type="button" class="btn-mini" id="addSaleItemBtn">+ 품목 추가</button>
-          </div>
-          <div id="saleItemsList">${renderItemRows()}</div>
-        </div>
-        ${fieldHtml({ label: '내역 요약', name: 'summary', value: v.summary || '', placeholder: '품목 입력 시 자동 생성 (예: 숙주 1박스)' })}
-        <div class="field-row">
-          ${fieldHtml({ label: '총 금액(원)', name: 'amount', type: 'number', value: v.amount != null ? v.amount : '', placeholder: '0', step: '1' })}
-          ${fieldHtml({ label: '수량 요약', name: 'quantity', value: v.quantity || '', placeholder: '예: 5kg × 1' })}
-        </div>
-        <div class="field-row">
-          ${fieldHtml({ label: '매출일', name: 'sale_date', type: 'date', value: v.sale_date || todayISO() })}
-          ${fieldHtml({ label: '결제 방법', name: 'payment_method', type: 'select', value: v.payment_method || '', options: [{ value: '', label: '미지정' }, '계좌이체', '현금', '카드'] })}
-        </div>
-        <div class="field-row">
-          ${fieldHtml({ label: '입금 상태', name: 'payment_status', type: 'select', value: v.payment_status || '입금 완료', options: ['입금 완료', '일부 입금', '미수'] })}
-          ${fieldHtml({ label: '입금일', name: 'paid_date', type: 'date', value: v.paid_date || '' })}
-        </div>
-        <div id="partialPaidBox" style="display:${v.payment_status === '일부 입금' ? 'block' : 'none'};background:#FFF8E6;border:1px solid #F5DF9A;border-radius:12px;padding:10px 12px;margin-bottom:12px">
-          ${fieldHtml({ label: '입금한 금액(원)', name: 'paid_amount', type: 'number', value: v.payment_status === '일부 입금' ? parsePaidAmount(v) : '', placeholder: '예: 100000', step: '1' })}
-          <div id="partialRemText" style="font-size:12.5px;font-weight:700;color:#B45309;margin-top:4px"></div>
-        </div>
-        ${fieldHtml({ label: '메모 (참고사항)', name: 'memo', type: 'textarea', rows: 3, value: stripPaidTag(v.memo || ''), placeholder: '엔터로 줄바꿈해서 여러 줄로 입력할 수 있어요' })}
-      </form>`;
-
-    const stmtBtn = id ? `<button type="button" class="btn-secondary" data-act="open-statement" data-id="${id}">📄 명세서</button>` : '';
-    openSheet({
-      title: id ? '매출 수정' : '매출 등록',
-      body,
-      foot: `<div class="sheet-actions">${stmtBtn}<button type="button" class="btn-secondary" data-act="close-sheet">닫기</button><button class="btn-primary" type="submit" form="saleForm">${id ? '수정 저장' : '매출 저장'}</button></div>${id ? `<button type="button" class="danger-btn" data-act="del-sale" data-id="${id}">삭제</button>` : ''}`,
-      onMount: (wrap) => {
-        const listEl = wrap.querySelector('#saleItemsList');
-        const recentBox = wrap.querySelector('#recentItemsBox');
-        let updatePartialUi = () => {};
-        const syncSummary = () => {
-          const { summary, quantity, total } = summarizeItems(lineItems);
-          const fAmt = wrap.querySelector('#f_amount');
-          const fSum = wrap.querySelector('#f_summary');
-          const fQty = wrap.querySelector('#f_quantity');
-          if (fAmt && total > 0) fAmt.value = String(total);
-          if (fSum && summary) fSum.value = summary;
-          if (fQty && quantity) fQty.value = quantity;
-          updatePartialUi();
-        };
-        const getRecentAccountData = (aid) => {
-          if (!aid) return { latestSale: null, items: [] };
-          const accObj = S.accounts.find((a) => a.id === aid);
-          const accName = accObj ? accObj.name : '';
-          const hist = realSales()
-            .filter((x) => x.id !== id && (x.account_id === aid || (accName && x.account_name === accName)))
-            .sort((a, b) => String(b.sale_date || b.created_at || '').localeCompare(String(a.sale_date || a.created_at || '')));
-          const seen = new Set();
-          const uniqueItems = [];
-          let latestSale = null;
-          hist.forEach((sale) => {
-            const parsed = parseSaleItems(sale).filter((it) => (it.name || '').trim() || Number(it.amount) > 0);
-            if (!latestSale && parsed.length) latestSale = { sale, items: parsed };
-            parsed.forEach((it) => {
-              const nm = (it.name || '').trim();
-              const sp = (it.spec || '').trim();
-              const key = `${nm}|${sp}`.toLowerCase();
-              if (!nm || seen.has(key)) return;
-              seen.add(key);
-              const q = it.qty !== '' && it.qty != null ? Number(it.qty) : 1;
-              const up = Number(it.unitPrice || 0);
-              const amt = Number(it.amount || 0);
-              const effUp = up > 0 ? up : (q > 0 && amt > 0 ? Math.round(amt / q) : 0);
-              uniqueItems.push({
-                name: nm,
-                spec: sp,
-                qty: q > 0 ? q : 1,
-                unitPrice: effUp,
-                amount: amt > 0 ? amt : Math.round((q > 0 ? q : 1) * effUp),
-                note: (it.note || '').trim(),
-                saleDate: sale.sale_date || '',
-              });
-            });
-          });
-          return { latestSale, items: uniqueItems.slice(0, 12) };
-        };
-        const renderRecentItems = (aid) => {
-          if (!recentBox) return;
-          const { latestSale, items } = getRecentAccountData(aid);
-          if (!items.length) {
-            recentBox.style.display = 'none';
-            recentBox.innerHTML = '';
-            return;
-          }
-          recentBox.style.display = 'block';
-          recentBox.innerHTML = `
-            <div class="recent-items-head">
-              <span>최근 거래 품목 <small>(누르면 자동 입력)</small></span>
-              ${latestSale && latestSale.items.length ? `<button type="button" class="recent-all-btn" id="fillLatestSaleBtn">직전 거래 불러오기</button>` : ''}
-            </div>
-            <div class="recent-chips">
-              ${items.map((it, i) => {
-                const sub = [it.spec, it.unitPrice > 0 ? `${won(it.unitPrice)}원` : (it.amount > 0 ? `${won(it.amount)}원` : '')].filter(Boolean).join(' · ');
-                return `<button type="button" class="recent-chip" data-ridx="${i}">
-                  <span class="rc-name">+ ${esc(it.name)}</span>
-                  ${sub ? `<span class="rc-sub">${esc(sub)}</span>` : ''}
-                </button>`;
-              }).join('')}
-            </div>`;
-          const applyItems = (arr, replaceAll = false) => {
-            if (replaceAll) {
-              lineItems = arr.map((it) => ({
-                name: it.name || '',
-                spec: it.spec || '',
-                qty: it.qty !== '' && it.qty != null ? it.qty : 1,
-                unitPrice: it.unitPrice || '',
-                amount: it.amount || '',
-                note: it.note || '',
-              }));
-            } else {
-              arr.forEach((it) => {
-                const rowObj = {
-                  name: it.name || '',
-                  spec: it.spec || '',
-                  qty: it.qty !== '' && it.qty != null ? it.qty : 1,
-                  unitPrice: it.unitPrice || '',
-                  amount: it.amount || '',
-                  note: it.note || '',
-                };
-                const isFirstEmpty = lineItems.length === 1 && !(lineItems[0].name || '').trim() && !(Number(lineItems[0].amount) > 0);
-                if (isFirstEmpty) lineItems[0] = rowObj;
-                else lineItems.push(rowObj);
-              });
-            }
-            listEl.innerHTML = renderItemRows();
-            bindList();
-            syncSummary();
-          };
-          recentBox.querySelectorAll('.recent-chip').forEach((chip) => {
-            chip.addEventListener('click', () => {
-              const it = items[Number(chip.dataset.ridx)];
-              if (!it) return;
-              applyItems([it], false);
-              toast(`${it.name} 추가했어요`);
-            });
-          });
-          const fillBtn = recentBox.querySelector('#fillLatestSaleBtn');
-          if (fillBtn && latestSale) {
-            fillBtn.addEventListener('click', () => {
-              applyItems(latestSale.items, true);
-              toast(`${shortDate(latestSale.sale.sale_date)} 거래 품목 불러왔어요`);
-            });
-          }
-        };
-        bindAccountPicker(wrap, (pickedId) => renderRecentItems(pickedId));
-        renderRecentItems(accId);
-        const bindList = () => {
-          listEl.querySelectorAll('.item-card').forEach((card) => {
-            const idx = Number(card.dataset.idx);
-            card.querySelectorAll('input').forEach((inp) => {
-              inp.addEventListener('input', () => {
-                const k = inp.dataset.k;
-                lineItems[idx][k] = inp.value;
-                if (k === 'qty' || k === 'unitPrice') {
-                  const q = Number(lineItems[idx].qty);
-                  const up = Number(lineItems[idx].unitPrice);
-                  if (!Number.isNaN(q) && !Number.isNaN(up) && lineItems[idx].unitPrice !== '') {
-                    const calc = Math.round(q * up);
-                    lineItems[idx].amount = calc;
-                    const amtEl = card.querySelector('input[data-k="amount"]');
-                    if (amtEl) amtEl.value = String(calc);
-                  }
-                }
-                syncSummary();
-              });
-            });
-            const delBtn = card.querySelector('.item-del');
-            if (delBtn) {
-              delBtn.addEventListener('click', () => {
-                lineItems.splice(idx, 1);
-                listEl.innerHTML = renderItemRows();
-                bindList();
-                syncSummary();
-              });
-            }
-          });
-        };
-        bindList();
-        wrap.querySelector('#addSaleItemBtn').addEventListener('click', () => {
-          lineItems.push({ name: '', spec: '', qty: 1, unitPrice: '', amount: '', note: '' });
-          listEl.innerHTML = renderItemRows();
-          bindList();
-        });
-
-        const statusSel = wrap.querySelector('#f_payment_status');
-        const partialBox = wrap.querySelector('#partialPaidBox');
-        const paidAmtInp = wrap.querySelector('#f_paid_amount');
-        const remText = wrap.querySelector('#partialRemText');
-        updatePartialUi = () => {
-          if (!statusSel || !partialBox) return;
-          const isPart = statusSel.value === '일부 입금';
-          partialBox.style.display = isPart ? 'block' : 'none';
-          if (isPart && remText) {
-            const amtElMain = wrap.querySelector('#f_amount');
-            const totalVal = Math.max(0, Math.round(Number((amtElMain && amtElMain.value) || 0)));
-            const paidVal = Math.max(0, Math.round(Number((paidAmtInp && paidAmtInp.value) || 0)));
-            const remVal = Math.max(0, totalVal - paidVal);
-            remText.textContent = totalVal > 0 ? `남은 미수금: ${won(remVal)}원 (총 ${won(totalVal)}원 중 ${won(Math.min(paidVal, totalVal))}원 입금)` : '총 금액을 먼저 입력해 주세요';
-          }
-        };
-        if (statusSel) statusSel.addEventListener('change', updatePartialUi);
-        if (paidAmtInp) paidAmtInp.addEventListener('input', updatePartialUi);
-        const fAmtMain = wrap.querySelector('#f_amount');
-        if (fAmtMain) fAmtMain.addEventListener('input', updatePartialUi);
-        updatePartialUi();
-
-        wrap.querySelector('#saleForm').addEventListener('submit', async (e) => {
-          e.preventDefault();
-          const fd = new FormData(e.target);
-          const aid = fd.get('account_id') || null;
-          const acc = S.accounts.find((x) => x.id === aid);
-          const totalAmt = fd.get('amount') ? Math.round(Number(fd.get('amount'))) : 0;
-          let status = fd.get('payment_status') || '입금 완료';
-          let paidAmt = fd.get('paid_amount') !== '' && fd.get('paid_amount') != null ? Math.max(0, Math.round(Number(fd.get('paid_amount')))) : 0;
-          if (status === '일부 입금') {
-            if (paidAmt <= 0) status = '미수';
-            else if (totalAmt > 0 && paidAmt >= totalAmt) {
-              status = '입금 완료';
-              paidAmt = totalAmt;
-            }
-          }
-          const cleanItems = lineItems
-            .filter((it) => (it.name || '').trim() || Number(it.amount) > 0)
-            .map((it) => ({
-              name: (it.name || '').trim(),
-              spec: (it.spec || '').trim(),
-              qty: it.qty !== '' ? Number(it.qty) : 1,
-              unitPrice: it.unitPrice !== '' ? Number(it.unitPrice) : 0,
-              amount: it.amount !== '' ? Number(it.amount) : 0,
-              note: (it.note || '').trim(),
-            }));
-          const sumInfo = summarizeItems(cleanItems);
-          const finalAmt = fd.get('amount') ? Number(fd.get('amount')) : (sumInfo.total || null);
-          const row = {
-            account_id: aid,
-            account_name: acc ? acc.name : v.account_name || null,
-            summary: (fd.get('summary') || '').trim() || sumInfo.summary || null,
-            amount: finalAmt,
-            quantity: (fd.get('quantity') || '').trim() || sumInfo.quantity || null,
-            sale_date: fd.get('sale_date') || null,
-            payment_method: fd.get('payment_method') || null,
-            payment_status: status,
-            paid_date: status === '입금 완료' || status === '일부 입금' ? fd.get('paid_date') || fd.get('sale_date') || todayISO() : null,
-            items: cleanItems.length ? JSON.stringify(cleanItems) : (v.items || null),
-            memo: withPaidTag(fd.get('memo'), status, paidAmt),
-          };
-          try {
-            if (id) await patchSale(id, row);
-            else await createRow('sales', row);
-            await loadAll();
-            closeSheet();
-            render();
-            toast('매출을 저장했어요');
-          } catch (err) {
-            toast('저장 실패: ' + err.message);
-          }
-        });
-      },
-    });
-  }
-
-  /* ----- 지출(매입대금) 폼 ----- */
-  function openExpenseForm({ id } = {}) {
-    const s = id ? S.sales.find((x) => x.id === id) : null;
-    const v = s || {};
-    const body = `
-      <form id="expenseForm">
-        ${fieldHtml({ label: '매입처', name: 'account_name', value: v.account_name || '', placeholder: '예) 청양농협, 고추방앗간' })}
-        ${fieldHtml({ label: '품목·내역', name: 'summary', value: v.summary || '', placeholder: '예) 건고추 매입대금' })}
-        <div class="field-row">
-          ${fieldHtml({ label: '매입 금액(원)', name: 'amount', type: 'number', value: v.amount != null ? v.amount : '', required: true, placeholder: '0', step: '1' })}
-          ${fieldHtml({ label: '수량', name: 'quantity', value: v.quantity || '', placeholder: '예) 10포대' })}
-        </div>
-        <div class="field-row">
-          ${fieldHtml({ label: '지출일', name: 'sale_date', type: 'date', value: v.sale_date || todayISO() })}
-          ${fieldHtml({ label: '결제 방법', name: 'payment_method', type: 'select', value: v.payment_method || '계좌이체', options: [{ value: '', label: '미지정' }, '계좌이체', '카드', '현금'] })}
-        </div>
-        ${fieldHtml({ label: '메모', name: 'memo', type: 'textarea', value: v.memo || '', placeholder: '매입 단가, 참고사항' })}
-      </form>`;
-    openSheet({
-      title: id ? '지출 수정' : '지출(매입대금) 등록',
-      body,
-      foot: `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">닫기</button><button class="btn-primary" type="submit" form="expenseForm">${id ? '수정 저장' : '지출 저장'}</button></div>${id ? `<button type="button" class="danger-btn" data-act="del-expense" data-id="${id}">삭제</button>` : ''}`,
-      onMount: (wrap) => {
-        wrap.querySelector('#expenseForm').addEventListener('submit', async (e) => {
-          e.preventDefault();
-          const fd = new FormData(e.target);
-          const amt = fd.get('amount') ? Number(fd.get('amount')) : null;
-          if (!amt || amt <= 0) return toast('매입 금액을 입력해 주세요');
-          const row = {
-            account_id: null,
-            account_name: (fd.get('account_name') || '').trim() || '물건 매입',
-            summary: (fd.get('summary') || '').trim() || '매입대금',
-            amount: amt,
-            quantity: (fd.get('quantity') || '').trim() || null,
-            sale_date: fd.get('sale_date') || todayISO(),
-            payment_method: fd.get('payment_method') || null,
-            payment_status: '지출',
-            paid_date: fd.get('sale_date') || todayISO(),
-            memo: (fd.get('memo') || '').trim() || null,
-          };
-          try {
-            if (id) await patchSale(id, row);
-            else await createRow('sales', row);
-            await loadAll();
-            closeSheet();
-            render();
-            toast('지출을 저장했어요');
-          } catch (err) {
-            toast('저장 실패: ' + err.message);
-          }
-        });
-      },
-    });
-  }
-
-  /* ----- 계약 폼 ----- */
-  function openContractForm({ id } = {}) {
-    const c = id ? S.contracts.find((x) => x.id === id) : null;
-    const v = c || {};
-    const body = `
-      <form id="contractForm">
-        ${fieldHtml({ label: '영업처', name: 'account_id', type: 'select', value: v.account_id || '', options: accountOptions(v.account_id) })}
-        ${fieldHtml({ label: '계약명', name: 'contract_name', value: v.contract_name || '', placeholder: '예) 숙주·콩나물 월 납품' })}
-        <div class="field-row">
-          ${fieldHtml({ label: '계약 금액(원)', name: 'contract_amount', type: 'number', value: v.contract_amount != null ? v.contract_amount : '', step: '1' })}
-          ${fieldHtml({ label: '계약 상태', name: 'contract_status', type: 'select', value: v.contract_status || '진행 중', options: ['진행 중', '완료', '중단'] })}
-        </div>
-        <div class="field-row">
-          ${fieldHtml({ label: '계약일', name: 'contract_date', type: 'date', value: v.contract_date || todayISO() })}
-          ${fieldHtml({ label: '납품 주기', name: 'delivery_cycle', value: v.delivery_cycle || '', placeholder: '예) 월 1회' })}
-        </div>
-        ${fieldHtml({ label: '계약 기간', name: 'contract_period', value: v.contract_period || '', placeholder: '예) 2026.12 ~ 2027.11' })}
-        ${fieldHtml({ label: '계약 품목', name: 'contract_items', value: v.contract_items || '', placeholder: '예) 숙주 1박스 / 콩나물 1박스' })}
-        ${fieldHtml({ label: '메모', name: 'memo', value: v.memo || '' })}
-      </form>`;
-    openSheet({
-      title: id ? '계약 수정' : '계약 등록',
-      body,
-      foot: `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">닫기</button><button class="btn-primary" type="submit" form="contractForm">${id ? '수정 저장' : '계약 저장'}</button></div>${id ? `<button type="button" class="danger-btn" data-act="del-contract" data-id="${id}">삭제</button>` : ''}`,
-      onMount: (wrap) => {
-        wrap.querySelector('#contractForm').addEventListener('submit', async (e) => {
-          e.preventDefault();
-          const fd = new FormData(e.target);
-          const aid = fd.get('account_id') || null;
-          const acc = S.accounts.find((x) => x.id === aid);
-          const row = {
-            account_id: aid,
-            account_name: acc ? acc.name : null,
-            contract_name: fd.get('contract_name') || null,
-            contract_amount: fd.get('contract_amount') ? Number(fd.get('contract_amount')) : null,
-            contract_status: fd.get('contract_status') || null,
-            contract_date: fd.get('contract_date') || null,
-            delivery_cycle: fd.get('delivery_cycle') || null,
-            contract_period: fd.get('contract_period') || null,
-            contract_items: fd.get('contract_items') || null,
-            memo: fd.get('memo') || null,
-          };
-          try {
-            if (id) await rest(`/contracts?id=eq.${enc(id)}`, { method: 'PATCH', body: row });
-            else await createRow('contracts', row);
-            await loadAll();
-            closeSheet();
-            render();
-            toast('계약을 저장했어요');
-          } catch (err) {
-            toast('저장 실패: ' + err.message);
-          }
-        });
-      },
-    });
-  }
-
-  /* ----- 거래명세서 미리보기 · 출력 · 이미지 저장 ----- */
-  function openStatement(id) {
-    const s = S.sales.find((x) => x.id === id);
-    if (!s) return;
-    const acc = S.accounts.find((a) => a.id === s.account_id) || {};
-    const items = parseSaleItems(s).filter((it) => (it.name || '').trim() || Number(it.amount) > 0);
-    const todayAmt = Number(s.amount) || items.reduce((sum, it) => sum + (Number(it.amount) || 0), 0);
-    const prevUnpaidDefault = s.account_id
-      ? unpaidSales().filter((x) => x.account_id === s.account_id && x.id !== s.id).reduce((sum, x) => sum + saleRemaining(x), 0)
-      : 0;
-    const state = {
-      mode: 'both',
-      bizNo: getAccountBizNo(acc),
-      custName: acc.name || s.account_name || '',
-      custCeo: acc.ceo_name || '',
-      custAddr: acc.address || '',
-      date: s.sale_date || todayISO(),
-      prevUnpaid: prevUnpaidDefault,
-      todayPaid: parsePaidAmount(s),
-      memo: stripPaidTag(s.memo || ''),
-    };
-
-    const buildSlipHtml = (color, label) => {
-      const totalSum = Number(state.prevUnpaid || 0) + todayAmt;
-      const totalUnpaid = totalSum - Number(state.todayPaid || 0);
-      const rowsHtml = Array.from({ length: Math.max(15, items.length) }, (_, i) => {
-        const it = items[i];
-        return `<tr>
-          <td class="ctr">${i + 1}</td>
-          <td>${it ? esc(it.name) : ''}</td>
-          <td class="ctr">${it ? esc(it.spec) : ''}</td>
-          <td class="num">${it && it.qty !== '' ? won(it.qty) : ''}</td>
-          <td class="num">${it && it.unitPrice !== '' && Number(it.unitPrice) > 0 ? won(it.unitPrice) : ''}</td>
-          <td class="num">${it && it.amount !== '' && Number(it.amount) > 0 ? won(it.amount) : ''}</td>
-          ${i === 0 ? `<td rowspan="${Math.max(15, items.length) + 3}" style="vertical-align:top;padding:6px;white-space:pre-wrap;word-break:break-word;line-height:1.35">${esc(state.memo)}</td>` : ''}
-        </tr>`;
-      }).join('');
-      return `
-        <div class="stmt-slip ${color}">
-          <div class="stmt-title"><b>거래명세서</b><span>(${label})</span></div>
-          <table class="stmt-tbl" style="border-bottom:0">
-            <colgroup>
-              <col style="width:28px"><col style="width:68px"><col><col style="width:28px"><col style="width:68px"><col>
-            </colgroup>
-            <tr>
-              <td class="lbl" rowspan="4" style="line-height:1.3">공<br>급<br>자</td>
-              <td class="lbl">사업자번호</td><td>${esc(SUP.bizNo || '')}</td>
-              <td class="lbl" rowspan="4" style="line-height:1.15">공<br>급<br>받<br>는<br>자</td>
-              <td class="lbl">사업자번호</td><td>${esc(state.bizNo)}</td>
-            </tr>
-            <tr>
-              <td class="lbl">상 호</td><td>${esc(SUP.name || '')}</td>
-              <td class="lbl">상 호</td><td><b>${esc(state.custName)}</b></td>
-            </tr>
-            <tr>
-              <td class="lbl">성 명</td><td>${esc(SUP.ceo || '')}</td>
-              <td class="lbl">성 명</td><td>${esc(state.custCeo)}</td>
-            </tr>
-            <tr>
-              <td class="lbl">주 소</td><td style="font-size:10.5px">${esc(SUP.address || '')}</td>
-              <td class="lbl">주 소</td><td style="font-size:10.5px">${esc(state.custAddr)}</td>
-            </tr>
-            <tr>
-              <td class="lbl" colspan="2">거래일자-NO</td><td>${esc(state.date)}</td>
-              <td class="lbl" colspan="2">담당자</td><td>${esc(SUP.manager || '')}</td>
-            </tr>
-          </table>
-          <table class="stmt-tbl">
-            <colgroup>
-              <col style="width:30px"><col style="width:155px"><col style="width:58px"><col style="width:42px"><col style="width:68px"><col style="width:75px"><col>
-            </colgroup>
-            <tr>
-              <td class="lbl">순번</td><td class="lbl">품 목</td><td class="lbl">규 격</td><td class="lbl">수 량</td>
-              <td class="lbl">단 가</td><td class="lbl">금 액</td><td class="lbl">참고사항</td>
-            </tr>
-            ${rowsHtml}
-            <tr>
-              <td class="lbl" colspan="2">전 미 수 금</td><td class="num">${won(state.prevUnpaid)}</td>
-              <td class="lbl" colspan="2">금 일 입 금</td><td class="lbl">총 미 수 금</td>
-            </tr>
-            <tr>
-              <td class="lbl" colspan="2">금일매출액</td><td class="num">${money(todayAmt)}</td>
-              <td class="num" colspan="2" rowspan="2">${won(state.todayPaid)}원</td>
-              <td class="num" rowspan="2"><b>${won(totalUnpaid)}원</b></td>
-            </tr>
-            <tr>
-              <td class="lbl" colspan="2">총 합 계</td><td class="num">${money(totalSum)}</td>
-            </tr>
-          </table>
-          <div class="stmt-bank">입금계좌 : ${esc(SUP.bank || '')}</div>
-        </div>`;
-    };
-
-    const buildPageHtml = () => {
-      if (state.mode === 'blue') return `<div class="stmt-page">${buildSlipHtml('blue', '공급받는자용')}</div>`;
-      if (state.mode === 'red') return `<div class="stmt-page">${buildSlipHtml('red', '공급자용')}</div>`;
-      return `<div class="stmt-page">${buildSlipHtml('red', '공급자용')}<div class="stmt-cut"></div>${buildSlipHtml('blue', '공급받는자용')}</div>`;
-    };
-
-    const renderStmtBlob = (cb) => {
-      const slips = state.mode === 'both'
-        ? [{ color: '#c62828', bg: '#fff5f5', label: '공급자용' }, { color: '#1d4ed8', bg: '#f2f6ff', label: '공급받는자용' }]
-        : state.mode === 'blue'
-          ? [{ color: '#1d4ed8', bg: '#f2f6ff', label: '공급받는자용' }]
-          : [{ color: '#c62828', bg: '#fff5f5', label: '공급자용' }];
-      const W = 1240;
-      const H = slips.length === 2 ? 1754 : 900;
-      const canvas = document.createElement('canvas');
-      canvas.width = W;
-      canvas.height = H;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, W, H);
-
-      const drawSlip = (ox, oy, sw, opt) => {
-        const sc = opt.color;
-        const sbg = opt.bg;
-        ctx.fillStyle = sc;
-        ctx.font = 'bold 32px "Malgun Gothic", "Apple SD Gothic Neo", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('거  래  명  세  서', ox + sw / 2, oy + 22);
-        ctx.strokeStyle = sc;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(ox + sw / 2 - 145, oy + 42);
-        ctx.lineTo(ox + sw / 2 + 145, oy + 42);
-        ctx.moveTo(ox + sw / 2 - 145, oy + 47);
-        ctx.lineTo(ox + sw / 2 + 145, oy + 47);
-        ctx.stroke();
-        ctx.font = 'bold 19px "Malgun Gothic", sans-serif';
-        ctx.fillText(`(${opt.label})`, ox + sw / 2, oy + 65);
-
-        const tx = ox;
-        const ty = oy + 82;
-
-        const box = (x, y, w, h, text, { fill, align = 'left', color = '#111', bold = false, fontSize = 15 } = {}) => {
-          if (fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
-          ctx.strokeStyle = sc;
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(x, y, w, h);
-          if (text !== undefined && text !== null && String(text) !== '') {
-            ctx.fillStyle = color;
-            ctx.font = `${bold ? 'bold ' : ''}${fontSize}px "Malgun Gothic", sans-serif`;
-            ctx.textAlign = align;
-            ctx.textBaseline = 'middle';
-            const pad = 9;
-            const txPos = align === 'center' ? x + w / 2 : align === 'right' ? x + w - pad : x + pad;
-            let sTxt = String(text);
-            while (sTxt.length > 4 && ctx.measureText(sTxt).width > w - pad * 2) {
-              sTxt = sTxt.slice(0, -1);
-            }
-            if (sTxt !== String(text) && sTxt.length > 1) sTxt = sTxt.slice(0, -1) + '…';
-            ctx.fillText(sTxt, txPos, y + h / 2);
-          }
-        };
-
-        // Top section: independent 50% / 50% split for 공급자 and 공급받는자
-        // Each half: 38px (세로제목) | 96px (항목라벨) | remaining (~436px) (값)
-        const half = sw / 2;
-        const wTag = 38;
-        const wLbl = 96;
-        const wVal = half - wTag - wLbl;
-        const rh = 30;
-
-        const vBox = (x, y, w, h, chars, { fill, color = '#111', bold = true, fontSize = 14, gap = 20 } = {}) => {
-          box(x, y, w, h, '', { fill });
-          ctx.fillStyle = color;
-          ctx.font = `${bold ? 'bold ' : ''}${fontSize}px "Malgun Gothic", sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          const totalH = (chars.length - 1) * gap;
-          const startY = y + h / 2 - totalH / 2;
-          chars.forEach((ch, idx) => ctx.fillText(ch, x + w / 2, startY + idx * gap));
-        };
-
-        // 공급자 (left half)
-        vBox(tx, ty, wTag, rh * 4, ['공', '급', '자'], { fill: sbg, color: sc, fontSize: 15, gap: 24 });
-        box(tx + wTag, ty, wLbl, rh, '사업자번호', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(tx + wTag + wLbl, ty, wVal, rh, SUP.bizNo || '', { fontSize: 17 });
-        box(tx + wTag, ty + rh, wLbl, rh, '상  호', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(tx + wTag + wLbl, ty + rh, wVal, rh, SUP.name || '', { fontSize: 17, bold: true });
-        box(tx + wTag, ty + rh * 2, wLbl, rh, '성  명', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(tx + wTag + wLbl, ty + rh * 2, wVal, rh, SUP.ceo || '', { fontSize: 17 });
-        box(tx + wTag, ty + rh * 3, wLbl, rh, '주  소', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(tx + wTag + wLbl, ty + rh * 3, wVal, rh, SUP.address || '', { fontSize: 15 });
-
-        // 공급받는자 (right half)
-        const rx = tx + half;
-        vBox(rx, ty, wTag, rh * 4, ['공', '급', '받', '는', '자'], { fill: sbg, color: sc, fontSize: 14, gap: 19 });
-        box(rx + wTag, ty, wLbl, rh, '사업자번호', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(rx + wTag + wLbl, ty, wVal, rh, state.bizNo, { fontSize: 17 });
-        box(rx + wTag, ty + rh, wLbl, rh, '상  호', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(rx + wTag + wLbl, ty + rh, wVal, rh, state.custName, { fontSize: 17, bold: true });
-        box(rx + wTag, ty + rh * 2, wLbl, rh, '성  명', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(rx + wTag + wLbl, ty + rh * 2, wVal, rh, state.custCeo, { fontSize: 17 });
-        box(rx + wTag, ty + rh * 3, wLbl, rh, '주  소', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(rx + wTag + wLbl, ty + rh * 3, wVal, rh, state.custAddr, { fontSize: 15 });
-
-        // Date / Manager row (same 50% / 50% split)
-        const y5 = ty + rh * 4;
-        box(tx, y5, wTag + wLbl, rh, '거래일자-NO', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(tx + wTag + wLbl, y5, wVal, rh, state.date, { fontSize: 17 });
-        box(rx, y5, wTag + wLbl, rh, '담당자', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 15 });
-        box(rx + wTag + wLbl, y5, wVal, rh, SUP.manager || '', { fontSize: 17 });
-
-        // Items table (7 columns, no 비고): 순번 | 품목 | 규격 | 수량 | 단가 | 금액 | 참고사항
-        const cols = [52, 278, 108, 76, 134, 152, 200]; // sum = 1000
-        const scale = sw / 1000;
-        const cw = cols.map((c) => c * scale);
-        const cx = [tx];
-        for (let i = 0; i < cw.length; i++) cx.push(cx[i] + cw[i]);
-
-        const cell = (c0, c1, y, h, text, opts = {}) => box(cx[c0], y, cx[c1] - cx[c0], h, text, opts);
-
-        const y6 = y5 + rh;
-        const hdrs = ['순번', '품  목', '규  격', '수  량', '단  가', '금  액', '참 고 사 항'];
-        hdrs.forEach((hTxt, i) => cell(i, i + 1, y6, rh, hTxt, { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 17 }));
-
-        const irh = 27;
-        const rowCnt = Math.max(15, items.length);
-        const y7 = y6 + rh;
-        for (let i = 0; i < rowCnt; i++) {
-          const ry = y7 + i * irh;
-          const it = items[i];
-          cell(0, 1, ry, irh, String(i + 1), { align: 'center', color: sc, fontSize: 16 });
-          cell(1, 2, ry, irh, it ? it.name : '', { fontSize: 16 });
-          cell(2, 3, ry, irh, it ? it.spec : '', { align: 'center', fontSize: 16 });
-          cell(3, 4, ry, irh, it && it.qty !== '' ? won(it.qty) : '', { align: 'right', fontSize: 16 });
-          cell(4, 5, ry, irh, it && Number(it.unitPrice) > 0 ? won(it.unitPrice) : '', { align: 'right', fontSize: 16 });
-          cell(5, 6, ry, irh, it && Number(it.amount) > 0 ? won(it.amount) : '', { align: 'right', fontSize: 16 });
-        }
-        // 참고사항 column spanning item rows + 3 summary rows (multiline + wrap)
-        const drawMemoBox = (x, y, w, h, text, { color = '#111', fontSize = 15 } = {}) => {
-          ctx.strokeStyle = sc;
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(x, y, w, h);
-          const raw = String(text || '');
-          if (!raw) return;
-          ctx.fillStyle = color;
-          ctx.font = `${fontSize}px "Malgun Gothic", sans-serif`;
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'top';
-          const padX = 9;
-          const padY = 10;
-          const maxW = w - padX * 2;
-          const lineH = Math.round(fontSize * 1.4);
-          const lines = [];
-          raw.split(/\r?\n/).forEach((para) => {
-            if (!para) {
-              lines.push('');
-              return;
-            }
-            let cur = '';
-            for (const ch of para) {
-              const next = cur + ch;
-              if (cur && ctx.measureText(next).width > maxW) {
-                lines.push(cur);
-                cur = ch;
-              } else {
-                cur = next;
+            if (id) {
+              const before = pickFields(v, LOG_FIELDS);
+              const after = pickFields(row, LOG_FIELDS);
+              const changes = diffFields(before, after, LOG_FIELDS);
+              if (!changes.length && !fd.get('sync_visit')) {
+                closeSheet();
+                toast('변경된 내용이 없어요');
+                return;
               }
+              await patchLog(id, { ...row, updated_by: S.rep, updated_at: nowIso });
+              if (changes.length) {
+                try {
+                  await writeLog({ action: 'update', target_type: 'visit_log', target_id: id, target_name: tname, summary: `${S.rep} 님이 [${tname}] 방문 기록을 수정했습니다.`, snapshot: { before, after, changes } });
+                } catch (le) { logErr = le.message; }
+              }
+            } else {
+              const created = await insertRow('visit_logs', { ...row, created_by: S.rep, updated_at: nowIso });
+              try {
+                await writeLog({ action: 'create', target_type: 'visit_log', target_id: created && created.id, target_name: tname, summary: `${S.rep} 님이 [${tname}] 방문 기록을 등록했습니다.`, snapshot: { after: pickFields(row, LOG_FIELDS) } });
+              } catch (le) { logErr = le.message; }
             }
-            if (cur) lines.push(cur);
-          });
-          const maxLines = Math.max(1, Math.floor((h - padY * 2) / lineH));
-          const drawLines = lines.slice(0, maxLines);
-          if (lines.length > maxLines) {
-            let last = drawLines[drawLines.length - 1];
-            while (last.length > 1 && ctx.measureText(last + '…').width > maxW) {
-              last = last.slice(0, -1);
+            if (fd.get('sync_visit') && aid && row.visit_date) {
+              try {
+                await patchAccount(aid, { last_visit_date: row.visit_date, updated_by: S.rep, updated_at: nowIso });
+                await writeLog({
+                  action: 'update',
+                  target_type: 'account',
+                  target_id: aid,
+                  target_name: acc ? acc.name : '영업처',
+                  summary: `${S.rep} 님이 [${acc ? acc.name : '영업처'}] 영업처 마지막 방문일을 ${row.visit_date}(으)로 바꿨습니다.`,
+                  snapshot: { before: { last_visit_date: (acc && acc.last_visit_date) || '' }, after: { last_visit_date: row.visit_date }, changes: [{ field: 'last_visit_date', label: '마지막 방문일', before: (acc && acc.last_visit_date) || '', after: row.visit_date }] },
+                });
+              } catch (le2) { logErr = logErr || le2.message; }
             }
-            drawLines[drawLines.length - 1] = last + '…';
+            await loadAll();
+            closeSheet();
+            render();
+            toast(logErr ? `저장 완료 · 이력 기록 실패: ${logErr}` : '기록을 저장했어요');
+          } catch (err) {
+            toast('저장 실패: ' + err.message);
           }
-          drawLines.forEach((ln, idx) => {
-            if (ln) ctx.fillText(ln, x + padX, y + padY + idx * lineH);
-          });
-        };
-        drawMemoBox(cx[6], y7, cx[7] - cx[6], irh * rowCnt + rh * 3, state.memo || '', { fontSize: 15 });
-
-        // Summary 3 rows (no 인수자): 전미수금/금일매출액/총합계 | 금액 | 금일입금 | 총미수금
-        const ys = y7 + irh * rowCnt;
-        const totalSum = Number(state.prevUnpaid || 0) + todayAmt;
-        const totalUnpaid = totalSum - Number(state.todayPaid || 0);
-        cell(0, 2, ys, rh, '전 미 수 금', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 16 });
-        cell(2, 3, ys, rh, won(state.prevUnpaid), { align: 'right', fontSize: 16 });
-        cell(3, 5, ys, rh, '금 일 입 금', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 16 });
-        cell(5, 6, ys, rh, '총 미 수 금', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 16 });
-
-        cell(0, 2, ys + rh, rh, '금일매출액', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 16 });
-        cell(2, 3, ys + rh, rh, money(todayAmt), { align: 'right', bold: true, fontSize: 16 });
-        cell(0, 2, ys + rh * 2, rh, '총  합  계', { fill: sbg, align: 'center', color: sc, bold: true, fontSize: 16 });
-        cell(2, 3, ys + rh * 2, rh, money(totalSum), { align: 'right', bold: true, fontSize: 16 });
-
-        cell(3, 5, ys + rh, rh * 2, `${won(state.todayPaid)}원`, { align: 'right', fontSize: 17 });
-        cell(5, 6, ys + rh, rh * 2, `${won(totalUnpaid)}원`, { align: 'right', bold: true, fontSize: 17 });
-
-        ctx.strokeStyle = sc;
-        ctx.lineWidth = 2.5;
-        ctx.strokeRect(tx, ty, sw, (ys + rh * 3) - ty);
-
-        ctx.fillStyle = '#111';
-        ctx.font = 'bold 25px "Malgun Gothic", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(`입금계좌 : ${SUP.bank || ''}`, ox + sw / 2, ys + rh * 3 + 30);
-      };
-
-      const padX = 50;
-      const sw = W - padX * 2;
-      if (slips.length === 2) {
-        drawSlip(padX, 30, sw, slips[0]);
-        ctx.strokeStyle = '#9ca3af';
-        ctx.setLineDash([8, 6]);
-        ctx.beginPath();
-        ctx.moveTo(30, 875);
-        ctx.lineTo(W - 30, 875);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        drawSlip(padX, 900, sw, slips[1]);
-      } else {
-        drawSlip(padX, 30, sw, slips[0]);
-      }
-
-      const fn = `${String(SUP.name || APP_TITLE).replace(/[\/:*?"<>|\s]+/g, '_')}_거래명세서_${(state.custName || '거래처').replace(/[\/:*?"<>|\s]+/g, '_')}_${state.date}.png`;
-      canvas.toBlob((blob) => {
-        if (!blob) return toast('이미지 생성에 실패했어요');
-        cb(blob, fn);
-      }, 'image/png');
-    };
-
-    const drawPngAndDownload = () => {
-      renderStmtBlob((blob, fn) => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fn;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-        toast('거래명세서 이미지를 저장했어요');
-      });
-    };
-
-    const copyStmtImage = () => {
-      if (!navigator.clipboard || typeof ClipboardItem === 'undefined') {
-        toast('이 브라우저는 이미지 복사를 지원하지 않아요. 이미지 저장을 이용해 주세요');
-        return;
-      }
-      renderStmtBlob(async (blob) => {
-        try {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          toast('이미지를 복사했어요! 카톡에 붙여넣기 하세요');
-        } catch (err) {
-          toast('복사에 실패했어요. 이미지 저장을 이용해 주세요');
-        }
-      });
-    };
-
-    const body = `
-      <div class="stmt-opts">
-        <div class="stmt-opts-grid">
-          <div class="stmt-opt-item"><div class="item-sub-lbl">용도</div>
-            <select id="st_mode">
-              <option value="both">공급자용 + 공급받는자용 (2매)</option>
-              <option value="blue">공급받는자용만</option>
-              <option value="red">공급자용만</option>
-            </select>
-          </div>
-          <div class="stmt-opt-item"><div class="item-sub-lbl">받는분 사업자번호</div><input id="st_biz" value="${esc(state.bizNo)}" placeholder="000-00-00000"></div>
-          <div class="stmt-opt-item"><div class="item-sub-lbl">전 미수금(원)</div><input id="st_prev" type="number" value="${state.prevUnpaid}"></div>
-          <div class="stmt-opt-item"><div class="item-sub-lbl">금일 입금(원)</div><input id="st_paid" type="number" value="${state.todayPaid}"></div>
-          <div class="stmt-opt-item stmt-opt-memo"><div class="item-sub-lbl">참고사항</div><textarea id="st_memo" rows="2" placeholder="선택 (엔터로 줄바꿈)">${esc(state.memo)}</textarea></div>
-        </div>
-      </div>
-      <div class="stmt-preview-wrap" id="stmtPreviewWrap">${buildPageHtml()}</div>`;
-
-    openSheet({
-      title: '거래명세서 미리보기',
-      className: 'sheet-stmt',
-      body,
-      foot: `<div class="sheet-actions stmt-foot-actions">
-        <button type="button" class="btn-secondary" id="stmtPrintBtn">🖨️ 인쇄 / PDF</button>
-        <button type="button" class="btn-copy-img" id="stmtCopyBtn">📋 이미지 복사</button>
-        <button type="button" class="btn-primary" id="stmtImgBtn">🖼️ 이미지 저장</button>
-        <button type="button" class="close-btn stmt-close-inline" data-act="close-sheet">닫기</button>
-      </div>`,
-      onMount: (wrap) => {
-        const previewEl = wrap.querySelector('#stmtPreviewWrap');
-        const refresh = () => { previewEl.innerHTML = buildPageHtml(); };
-        wrap.querySelector('#st_mode').addEventListener('change', (e) => { state.mode = e.target.value; refresh(); });
-        wrap.querySelector('#st_biz').addEventListener('input', (e) => { state.bizNo = e.target.value; refresh(); });
-        wrap.querySelector('#st_prev').addEventListener('input', (e) => { state.prevUnpaid = Number(e.target.value) || 0; refresh(); });
-        wrap.querySelector('#st_paid').addEventListener('input', (e) => { state.todayPaid = Number(e.target.value) || 0; refresh(); });
-        wrap.querySelector('#st_memo').addEventListener('input', (e) => { state.memo = e.target.value; refresh(); });
-
-        wrap.querySelector('#stmtImgBtn').addEventListener('click', drawPngAndDownload);
-        wrap.querySelector('#stmtCopyBtn').addEventListener('click', copyStmtImage);
-        wrap.querySelector('#stmtPrintBtn').addEventListener('click', () => {
-          let pa = document.getElementById('print-area');
-          if (!pa) {
-            pa = document.createElement('div');
-            pa.id = 'print-area';
-            document.body.appendChild(pa);
-          }
-          pa.innerHTML = buildPageHtml();
-          window.print();
         });
       },
     });
   }
 
   /* ---------------- 이벤트 ---------------- */
+  const WRITE_ACTS = new Set([
+    'add-account', 'edit-account', 'delete-account',
+    'add-visit', 'edit-visit', 'del-visit', 'cycle-status',
+    'add-prospect', 'add-rep', 'edit-rep', 'toggle-rep', 'del-rep',
+  ]);
+
   document.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
     const id = btn.dataset.id;
+    if (WRITE_ACTS.has(act) && !ensureWorker()) return;
 
     switch (act) {
       case 'tab': {
@@ -2887,17 +1826,56 @@
       case 'detail':
         if (id) openDetail(id);
         break;
+      case 'pick-worker':
+        openWorkerPicker();
+        break;
+      case 'set-worker': {
+        const nm = btn.dataset.name;
+        if (nm && findActiveRep(nm)) setWorker(nm);
+        else toast('선택할 수 없는 담당자입니다');
+        break;
+      }
       case 'add-account':
         openAccountForm(null);
         break;
       case 'edit-account':
         openAccountForm(id);
         break;
+      case 'show-on-map': {
+        if (!id) break;
+        closeSheet();
+        S.tab = 'map';
+        S.mScope = 'mine';
+        S.mFilter = 'all';
+        S.mStatus = 'all';
+        S.mRep = 'all';
+        S.mQ = '';
+        S._focusMkey = 'a:' + id;
+        render();
+        window.scrollTo(0, 0);
+        break;
+      }
       case 'delete-account': {
         const acc = S.accounts.find((a) => a.id === id);
         if (!acc) break;
-        const n = S.logs.filter((l) => l.account_id === id).length;
-        if (!confirm(`"${acc.name}" 영업처를 삭제할까요?${n ? `\n방문 기록 ${n}건도 함께 사라집니다.` : ''}`)) break;
+        if (!ensureWorker()) break;
+        const rel = S.logs.filter((l) => l.account_id === id);
+        const n = rel.length;
+        const msg = `현재 작업자 [${S.rep}] 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n"${acc.name}" 영업처를 삭제합니다.${n ? `\n방문 기록 ${n}건도 함께 삭제됩니다.` : ''}`;
+        if (!confirm(msg)) break;
+        try {
+          await writeLog({
+            action: 'delete',
+            target_type: 'account',
+            target_id: id,
+            target_name: acc.name,
+            summary: `${S.rep} 님이 [${acc.name}] 영업처를 삭제했습니다.${n ? ` (방문 기록 ${n}건 함께 삭제)` : ''}`,
+            snapshot: { record: { ...acc }, related_visit_logs: rel },
+          });
+        } catch (le) {
+          toast('이력 기록에 실패해 삭제하지 않았어요: ' + le.message);
+          break;
+        }
         try {
           await deleteRow('accounts', id);
           await loadAll();
@@ -2905,7 +1883,7 @@
           render();
           toast('삭제했어요');
         } catch (err) {
-          toast('삭제 실패: ' + err.message);
+          toast('삭제 실패(이력에는 삭제 시도가 기록됨): ' + err.message);
         }
         break;
       }
@@ -2915,37 +1893,133 @@
       case 'edit-visit':
         openVisitForm({ id });
         break;
-      case 'add-sale':
-        openSaleForm({ accountId: btn.dataset.account });
+      case 'del-visit': {
+        const l = S.logs.find((x) => x.id === id);
+        if (!l) break;
+        if (!ensureWorker()) break;
+        const nm = l.account_name || l.title || '방문 기록';
+        if (!confirm(`현재 작업자 [${S.rep}] 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n${l.visit_date || ''} "${nm}" 방문 기록을 삭제합니다.`)) break;
+        try {
+          await writeLog({
+            action: 'delete',
+            target_type: 'visit_log',
+            target_id: id,
+            target_name: nm,
+            summary: `${S.rep} 님이 [${nm}] 방문 기록을 삭제했습니다.`,
+            snapshot: { record: { ...l } },
+          });
+        } catch (le) {
+          toast('이력 기록에 실패해 삭제하지 않았어요: ' + le.message);
+          break;
+        }
+        const prev = S.detailId;
+        try {
+          await deleteRow('visit_logs', id);
+          await loadAll();
+          render();
+          if (prev && S.accounts.some((a) => a.id === prev)) openDetail(prev);
+          else closeSheet();
+          toast('삭제했어요');
+        } catch (err) {
+          toast('삭제 실패(이력에는 삭제 시도가 기록됨): ' + err.message);
+        }
         break;
-      case 'edit-sale':
-        openSaleForm({ id });
+      }
+      case 'cycle-status': {
+        const l = S.logs.find((x) => x.id === id);
+        if (!l) break;
+        const order = ['접수', '완료', '취소'];
+        const cur = order.indexOf(l.process_status || '접수');
+        const next = order[(cur + 1) % order.length];
+        const nowIso = new Date().toISOString();
+        const nm = l.account_name || l.title || '방문 기록';
+        try {
+          await patchLog(id, { process_status: next, updated_by: S.rep, updated_at: nowIso });
+          try {
+            await writeLog({
+              action: 'update',
+              target_type: 'visit_log',
+              target_id: id,
+              target_name: nm,
+              summary: `${S.rep} 님이 [${nm}] 방문 기록의 처리 상태를 '${next}'(으)로 바꿨습니다.`,
+              snapshot: { before: { process_status: l.process_status || '' }, after: { process_status: next }, changes: [{ field: 'process_status', label: '처리 상태', before: l.process_status || '', after: next }] },
+            });
+          } catch (le) { toast('변경했지만 이력 기록 실패: ' + le.message); }
+          await loadAll();
+          render();
+          toast(`처리 상태 · ${next}`);
+        } catch (err) {
+          toast('변경 실패: ' + err.message);
+        }
         break;
-      case 'open-statement':
-        if (id) openStatement(id);
+      }
+      case 'add-rep':
+        openRepForm(null);
         break;
-      case 'open-sales-breakdown':
-        openSalesBreakdown({ ym: btn.dataset.ym || S.month || currMonth(), mode: btn.dataset.mode || 'sales' });
+      case 'edit-rep':
+        openRepForm(id);
         break;
-      case 'open-account-monthly':
-        openAccountMonthlySales(btn.dataset.year);
+      case 'toggle-rep': {
+        const r = S.reps.find((x) => x.id === id);
+        if (!r) break;
+        const before = { active: r.active !== false };
+        const next = !(r.active !== false);
+        const after = { active: next };
+        try {
+          await patchRep(id, { active: next });
+          try {
+            await writeLog({
+              action: 'update',
+              target_type: 'sales_rep',
+              target_id: id,
+              target_name: r.name,
+              summary: `${S.rep} 님이 담당자 [${r.name}] 님을 ${next ? '재활성화' : '비활성화'}했습니다.`,
+              snapshot: { before, after, changes: [{ field: 'active', label: '사용 여부', before: next ? '비활성' : '활성', after: next ? '활성' : '비활성' }] },
+            });
+          } catch (le) { toast('변경했지만 이력 기록 실패: ' + le.message); }
+          await loadAll();
+          render();
+          toast(`${r.name} 님을 ${next ? '재활성화' : '비활성화'}했어요`);
+        } catch (err) {
+          toast('변경 실패: ' + err.message);
+        }
         break;
-      case 'add-expense':
-        openExpenseForm({});
+      }
+      case 'del-rep': {
+        const r = S.reps.find((x) => x.id === id);
+        if (!r) break;
+        if (!ensureWorker()) break;
+        const used = repUsage(r.name);
+        if (used.total) {
+          toast('기록에 쓰인 담당자는 삭제할 수 없어요. 비활성화를 이용하세요');
+          break;
+        }
+        if (!confirm(`현재 작업자 [${S.rep}] 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n담당자 "${r.name}" 님을 삭제합니다.`)) break;
+        try {
+          await writeLog({
+            action: 'delete',
+            target_type: 'sales_rep',
+            target_id: id,
+            target_name: r.name,
+            summary: `${S.rep} 님이 담당자 [${r.name}] 님을 삭제했습니다.`,
+            snapshot: { record: { ...r } },
+          });
+        } catch (le) {
+          toast('이력 기록에 실패해 삭제하지 않았어요: ' + le.message);
+          break;
+        }
+        try {
+          await deleteRow('sales_reps', id);
+          if (S.rep === r.name) { S.rep = ''; safeSet(WORKER_KEY, ''); }
+          await loadAll();
+          closeSheet();
+          render();
+          toast('삭제했어요');
+        } catch (err) {
+          toast('삭제 실패(이력에는 삭제 시도가 기록됨): ' + err.message);
+        }
         break;
-      case 'edit-expense':
-        openExpenseForm({ id });
-        break;
-      case 'add-contract':
-        openContractForm({});
-        break;
-      case 'edit-contract':
-        openContractForm({ id });
-        break;
-      case 'a-view':
-        S.aView = btn.dataset.view;
-        render();
-        break;
+      }
       case 'm-scope':
         S.mScope = btn.dataset.scope;
         render();
@@ -2965,6 +2039,10 @@
         break;
       case 'v-filter':
         S.vFilter = btn.dataset.filter;
+        render();
+        break;
+      case 'h-filter':
+        S.hFilter = btn.dataset.filter;
         render();
         break;
       case 'clear-q':
@@ -2990,20 +2068,8 @@
           const box = hqEl.closest('.search');
           if (box) box.classList.remove('filled');
         }
-        const res = $('#home-body');
-        if (res) res.innerHTML = homeBodyHtml();
-        break;
-      }
-      case 'clear-cq': {
-        S.cQ = '';
-        const cqEl = $('#cq');
-        if (cqEl) {
-          cqEl.value = '';
-          const box = cqEl.closest('.search');
-          if (box) box.classList.remove('filled');
-        }
-        const res = $('#clients-results');
-        if (res) res.innerHTML = clientsResultsHtml();
+        const res = $('#history-results');
+        if (res) res.innerHTML = historyResultsHtml();
         break;
       }
       case 'map-focus': {
@@ -3011,160 +2077,6 @@
         if (marker && S._map) {
           S._map.setView(marker.getLatLng(), 16, { animate: true });
           marker.openPopup();
-        }
-        break;
-      }
-      case 'sales-view':
-        S.salesView = btn.dataset.view;
-        render();
-        break;
-      case 'month':
-        S.month = shiftMonth(S.month || currMonth(), Number(btn.dataset.delta));
-        render();
-        break;
-      case 'set-month':
-        S.month = btn.dataset.ym;
-        render();
-        if (S.salesView === 'sales') openSalesBreakdown({ ym: S.month, mode: 'sales' });
-        break;
-      case 'toggle-paid': {
-        const s = S.sales.find((x) => x.id === id);
-        if (!s) break;
-        const total = Math.max(0, Math.round(Number(s.amount || 0)));
-        const curPaid = parsePaidAmount(s);
-        const curRem = saleRemaining(s);
-        const prevDetailId = S.detailId;
-        const prevBreakdown = S.breakdown ? { ...S.breakdown } : null;
-        const afterSave = async (msg) => {
-          await loadAll();
-          render();
-          if (prevDetailId && S.accounts.some((a) => a.id === prevDetailId)) openDetail(prevDetailId);
-          else if (prevBreakdown) openSalesBreakdown(prevBreakdown);
-          else closeSheet();
-          toast(msg);
-        };
-        const body = `
-          <div style="background:#F8FAFC;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:12px">
-            <div style="font-size:15px;font-weight:800;color:var(--ink)">${esc(s.account_name || '매출')}</div>
-            <div style="font-size:12.5px;color:var(--muted);margin-top:2px">${shortDate(s.sale_date)} · ${esc(s.summary || '매출')}</div>
-            <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:13.5px">
-              <span style="color:var(--muted)">총 금액</span><b>${won(total)}원</b>
-            </div>
-            <div style="display:flex;justify-content:space-between;margin-top:4px;font-size:13.5px">
-              <span style="color:var(--muted)">현재 입금</span><b style="color:var(--green)">${won(curPaid)}원</b>
-            </div>
-            <div style="display:flex;justify-content:space-between;margin-top:4px;font-size:14px">
-              <span style="color:var(--muted)">남은 미수</span><b style="color:${curRem ? 'var(--red)' : 'var(--green)'}">${won(curRem)}원</b>
-            </div>
-          </div>
-          <form id="payForm">
-            ${fieldHtml({ label: '이번에 추가로 받은 금액(원)', name: 'add_paid', type: 'number', value: '', placeholder: curRem > 0 ? `예: ${Math.min(100000, curRem)}` : '0', step: '1' })}
-            <div id="payPreview" style="font-size:12.5px;font-weight:700;color:#B45309;margin:-4px 0 10px"></div>
-            <div style="display:flex;gap:8px;margin-top:6px">
-              <button type="submit" class="btn-primary" style="flex:1">일부 입금 반영</button>
-              <button type="button" class="btn-secondary" id="payFullBtn" style="flex:1;background:#F2F4F6;color:var(--ink);border:1px solid var(--line)">전액 입금 완료</button>
-            </div>
-            ${s.payment_status !== '미수' ? `<button type="button" class="danger-btn" id="payResetBtn" style="margin-top:10px">미수(0원 입금)로 되돌리기</button>` : ''}
-          </form>
-        `;
-        openSheet({
-          title: '입금 처리',
-          body,
-          foot: `<button type="button" class="close-btn" style="margin-top:0" data-act="close-sheet">닫기</button>`,
-          onMount: (wrap) => {
-            const inp = wrap.querySelector('#f_add_paid');
-            const prevEl = wrap.querySelector('#payPreview');
-            const syncPrev = () => {
-              const add = Math.max(0, Math.round(Number((inp && inp.value) || 0)));
-              if (!add) { prevEl.textContent = ''; return; }
-              const nextPaid = Math.min(total, curPaid + add);
-              const nextRem = Math.max(0, total - nextPaid);
-              prevEl.textContent = nextRem === 0
-                ? `반영 후: 전액 입금 완료 (${won(total)}원)`
-                : `반영 후: 누적 입금 ${won(nextPaid)}원 · 남은 미수 ${won(nextRem)}원`;
-            };
-            if (inp) inp.addEventListener('input', syncPrev);
-            wrap.querySelector('#payForm').addEventListener('submit', async (e) => {
-              e.preventDefault();
-              const add = Math.max(0, Math.round(Number((inp && inp.value) || 0)));
-              if (!add) { toast('입금할 금액을 입력해 주세요'); return; }
-              const nextPaid = Math.min(total, curPaid + add);
-              const nextStatus = nextPaid >= total ? '입금 완료' : '일부 입금';
-              try {
-                await patchSale(id, {
-                  payment_status: nextStatus,
-                  paid_date: todayISO(),
-                  memo: withPaidTag(s.memo, nextStatus, nextPaid),
-                });
-                await afterSave(nextStatus === '입금 완료' ? '전액 입금 완료로 처리했어요' : `${won(add)}원 일부 입금 반영했어요 (남은 미수 ${won(total - nextPaid)}원)`);
-              } catch (err) {
-                toast('변경 실패: ' + err.message);
-              }
-            });
-            wrap.querySelector('#payFullBtn').addEventListener('click', async () => {
-              try {
-                await patchSale(id, {
-                  payment_status: '입금 완료',
-                  paid_date: todayISO(),
-                  memo: withPaidTag(s.memo, '입금 완료', 0),
-                });
-                await afterSave('전액 입금 완료로 바꿨어요');
-              } catch (err) {
-                toast('변경 실패: ' + err.message);
-              }
-            });
-            const resetBtn = wrap.querySelector('#payResetBtn');
-            if (resetBtn) {
-              resetBtn.addEventListener('click', async () => {
-                try {
-                  await patchSale(id, {
-                    payment_status: '미수',
-                    paid_date: null,
-                    memo: withPaidTag(s.memo, '미수', 0),
-                  });
-                  await afterSave('미수(0원 입금)로 되돌렸어요');
-                } catch (err) {
-                  toast('변경 실패: ' + err.message);
-                }
-              });
-            }
-          },
-        });
-        break;
-      }
-      case 'del-visit':
-      case 'del-sale':
-      case 'del-expense':
-      case 'del-contract': {
-        const table = act === 'del-visit' ? 'visit_logs' : act === 'del-contract' ? 'contracts' : 'sales';
-        const label = act === 'del-visit' ? '방문 기록' : act === 'del-sale' ? '매출' : act === 'del-expense' ? '지출' : '계약';
-        if (!confirm(`${label}을 삭제할까요?`)) break;
-        const prev = S.detailId;
-        try {
-          await deleteRow(table, id);
-          await loadAll();
-          render();
-          if (prev && S.accounts.some((a) => a.id === prev)) openDetail(prev);
-          else closeSheet();
-          toast('삭제했어요');
-        } catch (err) {
-          toast('삭제 실패: ' + err.message);
-        }
-        break;
-      }
-      case 'cycle-status': {
-        const l = S.logs.find((x) => x.id === id);
-        if (!l) break;
-        const order = ['접수', '완료', '취소'];
-        const cur = order.indexOf(l.process_status || '접수');
-        const next = order[(cur + 1) % order.length];
-        try {
-          await patchLog(id, { process_status: next });
-          await loadAll();
-          render();
-          toast(`처리 상태 · ${next}`);
-        } catch (err) {
-          toast('변경 실패: ' + err.message);
         }
         break;
       }
@@ -3196,7 +2108,6 @@
 
   /* ---------------- 시작 ---------------- */
   async function boot() {
-    S.month = currMonth();
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
