@@ -539,4 +539,9 @@ grant select on public.profiles to authenticated;
 grant update (display_name) on public.profiles to authenticated;
 -- legacy v1 tables (sales, contracts): no app access at all anymore
 
+-- helper functions are for the triggers / DB only (not callable as RPC by anon)
+revoke execute on function public.current_actor_name() from public, anon;
+revoke execute on function public.sprouts_disp(text, jsonb) from public, anon;
+revoke execute on function public.sprouts_changes(jsonb, jsonb, text[]) from public, anon;
+
 notify pgrst, 'reload schema';
