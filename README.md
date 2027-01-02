@@ -1,53 +1,80 @@
-# 숙주·콩나물 영업관리 앱 (v4)
+# 숙주·콩나물 영업관리 앱 (v5)
 
-영업처 · 지도(대전 숙주·콩나물 영업처 3,825곳) · 방문·응대 · 이력(감사 로그) · 담당자 관리를 위한 정적 웹앱(PWA)입니다.
-v3에서 **Supabase Auth 이메일+비밀번호 로그인**으로 데이터를 잠갔고, v4는 **영업처 등록/수정 폼의 `업체명` 입력 시 지도 데이터(prospects.json) 기반 실시간 자동완성(색인)**을 붙였습니다.
+영업처 · **재고(숙주·콩나물)** · **입금·청구·미수금 정산** · 지도(대전 숙주·콩나물 영업처 3,825곳) · 방문·응대 · 이력(감사 로그) · 담당자 관리를 위한 정적 웹앱(PWA)입니다.
+v3에서 **Supabase Auth 이메일+비밀번호 로그인**으로 데이터를 잠갔고, v4에서 **업체명 지도 색인 자동완성**을 붙였으며, v5는 첫 화면(**재고** 탭)에 **업체별 숙주·콩나물 재고와 입금·청구·미수금 정산**을 더했습니다.
 
-## v4 주요 내용
+## v5 주요 내용
+
+- **첫 화면 = `재고` 탭 / 하단 탭 5개**: `재고` · `지도` · `영업처` · `방문` · `이력`. 기존 `설정`(내 계정·표시 이름·로그아웃·담당자 관리)은 상단 오른쪽 **⚙ 설정 버튼**으로 어느 화면에서든 열 수 있습니다(설정 화면 왼쪽 위 ← 버튼으로 돌아오기).
+- **상단 요약 카드**: 전체 깔린 재고(숙주 N개 · 콩나물 M개), 이번 달 반품·폐기 R개, 총 미수금 X원, 이번 달 입금 Y원. 현장에서도 잘 보이도록 큰 글씨와 높은 대비로 표시합니다.
+- **빠른 실행**: `+ 재고 기록` · `+ 입금/청구`.
+- **검색·필터**: `전체` · `재고 있음` · `미수금 있음` · `반품 있음` 칩과 업체명·지역 검색.
+- **업체별 재고·정산 카드**: 숙주·콩나물 현재 깔린 수량과 초도/보충/교체/판매/반품 합계 요약, 미수금(청구 − 입금 − 차감, 0원이면 `정산 완료`), 카드 버튼 `재고 기록` · `반품·교체` · `입금 등록` · `상세 내역`.
+- **`+ 재고 기록` 모달**:
+  - 영업처 검색 선택기(기존 IME-safe 검색 UI) · 품목(숙주/콩나물) · 구분 버튼 `초도깔기 (+)` · `보충 (+)` · `판매 (−)` · `반품폐기 (−)` · `반품·교체`.
+  - **`반품·교체`**: `상한 수량(반품)`과 `새로 깔아준 수량(교체)`(기본값 = 상한 수량)을 한 번에 입력하면 `반품폐기(-)`와 `교체입고(+)` 2건을 한 요청으로 저장합니다.
+  - 날짜(오늘) · 수량 · 단가(업체 `mung_price`/`bean_price` 자동 채움·수정 가능) · 메모 · 실시간 **`기록 후 예상 재고: N개`**(현재 → 기록 후, 재고보다 많이 나가면 빨간 안내).
+  - `초도깔기`/`보충`/`판매`에서는 **`정산 금액도 함께 청구 기록`** 체크(기본 꺼짐)로 수량 × 단가 청구를 `payment_logs`에 함께 저장할 수 있습니다(금액 수정 가능, 체크 시 청구 금액을 크게 미리 보여 줌).
+- **`+ 입금/청구` 모달**: 영업처 검색 선택기, 구분 `입금`/`청구`/`차감`, 금액(콤마 자동 포맷), 날짜, 방법(`계좌이체`·`현금`·`카드`·`기타`, 선택), 메모, 실시간 미리보기 **`현재 미수금 → 반영 후 미수금`**.
+- **`상세 내역`(업체별 재고·정산)**: 숙주·콩나물 수량과 미수금, `재고 기록`·`반품·교체`·`입금/청구` 바로가기, 재고 타임라인과 입금·청구 타임라인. 각 항목을 눌러 수정하거나 `삭제`(확인 다이얼로그)할 수 있습니다.
+- **영업처 상세**에도 해당 업체의 숙주·콩나물 재고와 미수금을 짧게 보여 주고 `재고 기록`·`반품·교체`·`입금 등록`으로 바로 이어집니다.
+- **보안·기록(v3와 동일한 규칙)**: 새 테이블 `inventory_logs` · `payment_logs`도 RLS·권한으로 `authenticated`만 접근하고 `anon`은 전부 차단(HTTP 401)입니다. `created_by`/`updated_by`는 DB BEFORE 트리거가 로그인한 본인 이름으로 강제 기록하고, 작성·수정·삭제(삭제 전 스냅샷)는 `activity_logs`에 남습니다. `stock_delta`는 서버 BEFORE 트리거가 `move_type`과 `qty`로 계산합니다(`초도깔기`/`보충`/`교체입고` = `+qty`, `판매`/`반품폐기` = `-qty`).
+- **영업처 삭제 시**: 함께 지워지는 재고 기록·입금/청구 기록도 영업처 삭제 스냅샷(`related_inventory_logs`, `related_payment_logs`)에 보존됩니다.
+- **되돌리기**: Supabase SQL Editor에서 `rollback_to_v4.sql`을 실행하고 v4 파일(`work/sprouts-app-v4/`)을 GitHub에 다시 올리면 v4로 복구됩니다(재고·입금 기록 테이블은 삭제됨).
+
+## v4 주요 내용 (유지)
 
 - **업체명 자동완성(지도 색인)**: `영업처 등록`·`영업처 수정` 폼의 `업체명`에 글자를 입력하면 `prospects.json` 3,825곳에서 후보를 찾아 드롭다운으로 최대 8곳을 보여 줍니다.
   - 매칭: 공백·특수문자를 무시한 정규화 문자열로 상호명·동·구·주소를 검색하고 ① 상호명 완전/앞부분 일치 → ② 상호명 포함 → ③ 동네명+상호 일부 → ④ 주소·동 일치 순으로 정렬합니다. (띄어쓰기로 여러 단어를 넣으면 조건을 모두 만족하는 곳만 보여 줍니다. 예: `도마 정육`)
   - 후보 행: **상호명** · **업종 배지(색상)** · 구·동 + 도로명주소 · 전화번호(있으면) · 이미 내 영업처(`accounts`)에 같은 상호+주소(또는 같은 좌표)로 등록돼 있으면 **`이미 등록됨`**
   - 후보를 누르면 `업체명`·`업종`·`지역`·`주소`·`전화번호`(있을 때만)가 채워지고 좌표가 폼에 연결됩니다. 폼에는 **`📍 지도 연결됨 (위도, 경도)`** 배지와 `연결 해제` 버튼이 붙고, 저장할 때는 그 좌표를 `[좌표:lat,lng]` 태그로 그대로 저장해 Nominatim 재지오코딩을 생략합니다.
   - 한글 IME 조합 중에는 입력 이벤트를 건너뛰고, 입력할 때 폼 전체가 아니라 **드롭다운 영역만** 다시 그립니다.
-  - 지도에 없는 업체는 드롭다운 하단 안내(`지도에 없는 업체는 그대로 입력해 저장할 수 있어요.`)대로 그냥 입력해 저장할 수 있습니다(기존 동작 유지).
+  - 지도에 없는 업체는 드롭다운 하단 안내(`지도에 없는 업체는 그대로 입력해 저장할 수 있어요.`)대로 그냥 입력해 저장할 수 있습니다.
   - 지도 핀의 `영업처 등록` 프리필로 열 때도, 기존 영업처를 수정할 때도 같은 📍 배지가 보입니다. 주소를 직접 고치면 연결이 풀리고 저장 시 새 주소로 다시 위치를 찾습니다.
 
-## v3 주요 내용
+## v3 주요 내용 (유지)
 
-- **로그인 / 회원가입**: 앱을 열면 로그인 화면만 보입니다(지도·영업처·방문·이력·설정은 로그인 후).
-  - 회원가입: 이름(실명/닉네임) · 이메일 · 비밀번호(6자 이상) · 비밀번호 확인.
-  - 가입하면 입력한 이메일로 **확인 링크**가 발송됩니다(Supabase 기본 설정: Confirm email 켜짐). 메일함에서 링크를 누른 뒤 로그인하세요.
+- **로그인 / 회원가입**: 앱을 열면 로그인 화면만 보입니다(재고·지도·영업처·방문·이력·설정은 로그인 후).
+  - 회원가입: 이름(실명/닉네임) · 이메일 · 비밀번호(6자 이상) · 비밀번호 확인. 가입하면 확인 링크가 발송됩니다.
   - 한 번 로그인하면 폰·PC에서 로그인이 유지되고, 토큰이 만료되면 자동 갱신됩니다.
-  - 상단의 **내 이름 배지**를 누르면 설정(내 계정·표시 이름 수정·로그아웃)으로 이동합니다.
-- **비로그인(anon) 전면 차단**: `accounts` · `visit_logs` · `sales_reps` · `activity_logs` · `profiles` · `sales` · `contracts` 모두 anon 권한을 회수했습니다. 공개 키만으로 요청하면 401/403입니다.
-- **DB 트리거 기반 자동 기록(사칭·이력 조작 불가)**:
-  - `accounts` · `visit_logs`에 `created_by` / `updated_by` / `updated_at`을 **DB 트리거(`BEFORE INSERT/UPDATE`)**가 `auth.uid()`로 찾은 로그인 계정 이름으로 덮어씁니다. 앱이 다른 이름을 보내도 무시됩니다.
-  - `activity_logs`는 `SECURITY DEFINER` 트리거만 INSERT합니다. 로그인한 사용자에게는 SELECT 권한만 있어 앱·키로 이력을 쓰거나 고칠 수 없습니다.
-  - 영업처 삭제 시 함께 지워지는 방문 기록은 삭제 스냅샷(`related_visit_logs`)에 보존됩니다.
-- **프로필(`profiles`)**: 가입 시 `auth.users` INSERT 트리거가 자동 생성하고, `sales_reps`(담당자 태그)에 같은 이름이 없으면 자동 추가합니다. `display_name`은 UNIQUE라 남의 이름으로 바꿔 사칭할 수 없습니다.
-- **담당자(`sales_reps`)**: `영업 담당자` · `영업한 사람` 드롭다운은 "누가 영업을 뛰었는지" 표시하는 태그로 남아 있습니다(작성자 기록과는 별개).
-- **되돌리기**: `rollback_to_v2.sql`을 Supabase SQL Editor에서 실행하고 v2 파일(`work/sprouts-app-v2/`)을 GitHub에 다시 올리면 v2로 복구됩니다.
+  - 상단 오른쪽 **⚙ 설정** 버튼 → 내 계정·표시 이름 수정·로그아웃·담당자 관리.
+- **비로그인(anon) 전면 차단**: `accounts` · `visit_logs` · `sales_reps` · `activity_logs` · `profiles` · `sales` · `contracts` + v5의 `inventory_logs` · `payment_logs` 모두 anon 권한을 회수했습니다. 공개 키만으로 요청하면 401/403입니다.
+- **DB 트리거 기반 자동 기록(사칭·이력 조작 불가)**: `accounts` · `visit_logs` · `inventory_logs` · `payment_logs`의 `created_by`/`updated_by`/`updated_at`을 트리거가 로그인 계정 이름으로 덮어씁니다. `activity_logs`는 `SECURITY DEFINER` 트리거만 INSERT합니다.
+- **프로필(`profiles`)**: 가입 시 `auth.users` INSERT 트리거가 자동 생성하고, `sales_reps`(담당자 태그)에 같은 이름이 없으면 자동 추가합니다. `display_name`은 UNIQUE입니다.
+- **되돌리기(v3→v2)**: `rollback_to_v2.sql` + v2 파일(`work/sprouts-app-v2/`).
 
 ## 파일 구성
 
 | 파일 | 설명 |
 | --- | --- |
-| `index.html` | 앱 화면 뼈대 (하단 탭 5개: 지도·영업처·방문·이력·설정, `noindex`) |
-| `app.js` | 앱 전체 로직 (로그인/회원가입·세션 갱신·지도·영업처·방문·이력·담당자·단가) |
-| `styles.css` | 화면 스타일 (폰 + PC 960px 이상 사이드바 레이아웃 + 로그인 화면) |
-| `config.js` | Supabase 연결 정보·앱 이름 (v2와 동일 값) |
+| `index.html` | 앱 화면 뼈대 (하단 탭 5개: 재고·지도·영업처·방문·이력, `noindex`) |
+| `app.js` | 앱 전체 로직 (로그인/회원가입·세션 갱신·재고/입금 정산·지도·영업처·방문·이력·담당자·단가) |
+| `styles.css` | 화면 스타일 (폰 + PC 960px 이상 사이드바 레이아웃 + 로그인 화면 + v5 재고·정산 화면) |
+| `config.js` | Supabase 연결 정보·앱 이름 (v2~v5 동일 값) |
 | `prospects.json` | 대전 숙주·콩나물 영업처 미방문 후보 3,825곳(좌표 보유, 지도·검색·업체명 색인용) |
-| `supabase_migration_v3.sql` | 이번에 Supabase에 실행한 ASCII 전용 마이그레이션 (profiles·트리거·RLS·권한) |
-| `supabase_schema.sql` | v3 전체 스키마 (한국어 주석, 마이그레이션 겸용) |
+| `supabase_migration_v5.sql` | v5 마이그레이션 (ASCII 전용: inventory_logs·payment_logs·트리거·RLS·권한, 여러 번 실행해도 안전) |
+| `rollback_to_v4.sql` | v5 → v4 되돌리기 SQL (새 테이블 2개 삭제, 영업처 삭제 감사 함수 v3 상태로 복원) |
+| `supabase_migration_v3.sql` | v3 마이그레이션 (profiles·트리거·RLS·권한) |
+| `supabase_schema.sql` | v3 전체 스키마 (한국어 주석, 참고용) |
+| `supabase_migration_v2.sql` | v2 마이그레이션 (참고용) |
 | `rollback_to_v2.sql` | v3 → v2 되돌리기 SQL |
-| `sw.js` / `manifest.json` / `icons/` | PWA(홈 화면 설치)용 파일, 캐시 `sprouts-v4` |
+| `sw.js` / `manifest.json` / `icons/` | PWA(홈 화면 설치)용 파일, 캐시 `sprouts-v5` |
 
 ## Supabase 설정 메모
 
+- 프로젝트: `klpxevdfyuwxthocgdxj` (`https://klpxevdfyuwxthocgdxj.supabase.co`).
 - Authentication > Sign In / Providers: `Email` 활성, `Confirm email` 켜짐(기본값 유지).
 - Authentication > URL Configuration: Site URL `https://sprouts-sales-app.vercel.app`, Redirect URL `https://sprouts-sales-app.vercel.app/**`.
-- 테이블·함수·트리거 이름: `profiles`, `current_actor_name()`, `handle_new_user()`, `sprouts_changes()`, `sprouts_disp()`, `sprouts_accounts_before/audit/delete_audit`, `sprouts_visit_logs_before/audit/delete_audit`, `sprouts_sales_reps_audit/delete_audit`.
+- 테이블: `profiles`, `accounts`, `visit_logs`, `sales_reps`, `activity_logs`, `inventory_logs`(v5), `payment_logs`(v5), 레거시 `sales`·`contracts`(접근 차단).
+- 주요 함수·트리거: `current_actor_name()`, `handle_new_user()`, `sprouts_changes()`, `sprouts_disp()`, `sprouts_accounts_before/audit/delete_audit`, `sprouts_visit_logs_before/audit/delete_audit`, `sprouts_sales_reps_audit/delete_audit`, `sprouts_inventory_logs_before/audit/delete_audit`, `sprouts_payment_logs_before/audit/delete_audit`.
+
+## 재고·정산 계산 규칙
+
+- **현재 재고**(업체×품목) = `inventory_logs.stock_delta` 합계. `stock_delta`는 서버가 `move_type`으로 정합니다(`초도깔기`·`보충`·`교체입고` = `+qty`, `판매`·`반품폐기` = `-qty`).
+- **미수금** = Σ`청구` − Σ`입금` − Σ`차감` (`payment_logs`). 0이면 `정산 완료`, 음수면 `선입금`으로 표시합니다.
+- **총 미수금** = 미수금이 양수인 업체들의 미수금 합계.
+- **이번 달 반품·폐기** = 이번 달 `moved_at`의 `반품폐기` `qty` 합계. **이번 달 입금** = 이번 달 `entry_date`의 `입금` `amount` 합계.
+- `반품·교체` 저장은 `반품폐기` 행과 `교체입고` 행을 배열 하나로 보내 한 트랜잭션으로 기록합니다.
 
 ## 지도에서 영업처 등록
 

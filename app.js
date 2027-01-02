@@ -1,5 +1,7 @@
-/* 숙주·콩나물 영업관리 앱 v4 · Supabase Auth(이메일+비밀번호) 로그인 + Supabase REST 직접 연동 + 업체명→지도(prospects.json) 색인 자동완성
- *  - 로그인한 계정으로만 지도·영업처·방문·이력·설정 사용 (비로그인 접근은 DB에서도 차단)
+/* 숙주·콩나물 영업관리 앱 v5 · Supabase Auth(이메일+비밀번호) 로그인 + Supabase REST 직접 연동
+ *  - 첫 화면(재고 탭): 업체별 숙주·콩나물 재고(초도깔기·보충·판매·반품폐기·교체입고)와 입금·청구·미수금 정산
+ *  - 지도(prospects.json 3,825곳) · 영업처(업체명 지도 색인 자동완성) · 방문·응대 · 이력 · 설정(상단 톱니 버튼)
+ *  - 로그인한 계정으로만 사용 (비로그인 접근은 DB에서도 차단)
  *  - 작성자·수정자·삭제자와 이력(activity_logs)은 DB 트리거가 로그인한 본인 이름으로 자동 기록
  *  - 로그인 세션은 자동 갱신되어 한 번 로그인하면 폰·PC에서 유지
  */
@@ -31,7 +33,8 @@
   const safeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} };
 
   const S = {
-    tab: 'map',
+    tab: 'inventory',
+    prevTab: 'inventory',
     ready: false,
     // v3 로그인 상태
     auth: null,          // { access_token, refresh_token, expires_at, user_id, email }
@@ -45,6 +48,11 @@
     logs: [],
     reps: [],
     activity: [],
+    // v5 재고·입금 정산
+    inventory: [],
+    payments: [],
+    invFilter: 'all',
+    invQ: '',
     // 지도
     mScope: 'all',
     mFilter: 'all',
@@ -328,8 +336,10 @@
     S.logs = [];
     S.reps = [];
     S.activity = [];
+    S.inventory = [];
+    S.payments = [];
     S.ready = false;
-    S.tab = 'map';
+    S.tab = 'inventory';
     S.authBusy = false;
     S.authMode = 'login';
     S.authError = msg || '';
@@ -383,8 +393,10 @@
     S.logs = [];
     S.reps = [];
     S.activity = [];
+    S.inventory = [];
+    S.payments = [];
     S.ready = false;
-    S.tab = 'map';
+    S.tab = 'inventory';
     S.authMode = 'login';
     S.authError = '';
     S.authNotice = '로그아웃했어요. 다시 로그인해 주세요.';
@@ -425,18 +437,22 @@
   }
 
   async function loadAll() {
-    const [profiles, accounts, logs, reps, activity] = await Promise.all([
+    const [profiles, accounts, logs, reps, activity, inventory, payments] = await Promise.all([
       rest(`/profiles?id=eq.${enc(S.auth.user_id)}&select=id,email,display_name,role`),
       rest('/accounts?select=*&order=name.asc'),
       rest('/visit_logs?select=*&order=visit_date.desc.nullslast,created_at.desc'),
       rest('/sales_reps?select=*&order=created_at.asc'),
       rest('/activity_logs?select=*&order=created_at.desc&limit=500'),
+      rest('/inventory_logs?select=*&order=moved_at.desc,created_at.desc'),
+      rest('/payment_logs?select=*&order=entry_date.desc,created_at.desc'),
     ]);
     if (Array.isArray(profiles) && profiles[0]) S.profile = profiles[0];
     S.accounts = accounts || [];
     S.logs = logs || [];
     S.reps = reps || [];
     S.activity = activity || [];
+    S.inventory = inventory || [];
+    S.payments = payments || [];
     S.ready = true;
   }
 
@@ -462,12 +478,16 @@
     visit_date: '날짜', log_type: '유형', process_status: '처리 상태', content: '내용',
     role: '역할', active: '사용 여부', id: 'ID', created_at: '등록일', created_by: '작성자',
     updated_by: '수정자', updated_at: '수정일',
+    item: '품목', move_type: '구분', qty: '수량', stock_delta: '재고 증감', unit_price: '단가',
+    moved_at: '날짜', note: '메모', entry_type: '구분', amount: '금액', method: '방법', entry_date: '날짜',
   };
   const ACCOUNT_FIELDS = ['name', 'status', 'rep_name', 'region', 'industry', 'phone', 'address', 'ceo_name', 'source', 'current_supplier', 'current_price', 'mung_price', 'bean_price', 'price_note', 'sample_reaction', 'last_visit_date', 'next_contact_date', 'total_sales_note'];
   const LOG_FIELDS = ['account_name', 'rep_name', 'title', 'visit_date', 'log_type', 'process_status', 'content'];
   const ACCOUNT_DISPLAY = ['name', 'status', 'rep_name', 'region', 'industry', 'phone', 'address', 'ceo_name', 'source', 'current_supplier', 'current_price', 'mung_price', 'bean_price', 'price_note', 'sample_reaction', 'last_visit_date', 'next_contact_date', 'total_sales_note'];
   const LOG_DISPLAY = ['account_name', 'rep_name', 'title', 'visit_date', 'log_type', 'process_status', 'content'];
   const REP_DISPLAY = ['name', 'role', 'phone', 'active'];
+  const INV_DISPLAY = ['item', 'move_type', 'qty', 'stock_delta', 'unit_price', 'moved_at', 'note'];
+  const PAY_DISPLAY = ['entry_type', 'amount', 'method', 'entry_date', 'note'];
 
   const pickFields = (obj, fields) => {
     const out = {};
@@ -507,6 +527,10 @@
     chev: '<svg class="chev" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>',
     search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>',
     doc: '<svg viewBox="0 0 24 24"><path d="M7 3h7l4 4v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v4h4"/></svg>',
+    gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v2.2M12 19.3v2.2M21.5 12h-2.2M4.7 12H2.5M18.7 5.3l-1.6 1.6M6.9 17.1l-1.6 1.6M18.7 18.7l-1.6-1.6M6.9 6.9 5.3 5.3"/></svg>',
+    back: '<svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>',
+    box: '<svg viewBox="0 0 24 24"><path d="M4 8.5 12 4l8 4.5v7L12 20l-8-4.5v-7Z"/><path d="M4 8.5 12 13l8-4.5M12 13v7"/></svg>',
+    pay: '<svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10.5h18M7 15h4"/></svg>',
   };
 
   const pill = (text, tone) => `<span class="pill ${tone || ''}">${esc(text)}</span>`;
@@ -521,14 +545,16 @@
 
   /* ---------------- 상단바 ---------------- */
   function renderTopbar() {
+    const sum = invSummary();
     const map = {
+      inventory: { title: '재고', sub: `영업처 ${S.accounts.length}곳 · 미수금 ${sum.dueCnt}곳` },
       map: { title: '지도', sub: `내 영업처 ${S.accounts.length}곳` },
       accounts: { title: '영업처', sub: `전체 ${S.accounts.length}곳` },
       visits: { title: '방문·응대', sub: `기록 ${activeLogs().length}건` },
       history: { title: '이력', sub: `기록 ${S.activity.length}건` },
       settings: { title: '설정', sub: `담당자 ${activeReps().length}명 활동 중` },
     };
-    const t = map[S.tab] || map.map;
+    const t = map[S.tab] || map.inventory;
     const action =
       S.tab === 'map'
         ? `<button class="btn-primary" data-act="add-account">${ICON.plus}영업처</button>`
@@ -539,12 +565,9 @@
             : S.tab === 'settings'
               ? `<button class="btn-primary" data-act="add-rep">${ICON.plus}담당자</button>`
               : '';
-    const me = myName();
-    const userChip = `
-      <button class="worker-chip me" data-act="go-settings" aria-label="내 계정 · 설정">
-        ${ICON.user}<span class="wc-name">${esc(me || '내 계정')}</span>
-      </button>`;
-    topbar.innerHTML = `<div><h1>${esc(t.title)}</h1><span class="sub">${esc(t.sub)}</span></div><div class="topbar-actions">${userChip}${action}</div>`;
+    const gear = `<button class="icon-btn topbar-gear" data-act="go-settings" aria-label="설정" title="설정">${ICON.gear}</button>`;
+    const back = S.tab === 'settings' ? `<button class="icon-btn topbar-back" data-act="settings-back" aria-label="뒤로 가기" title="뒤로 가기">${ICON.back}</button>` : '';
+    topbar.innerHTML = `<div class="topbar-title">${back}<div class="topbar-ttl"><h1>${esc(t.title)}</h1><span class="sub">${esc(t.sub)}</span></div></div><div class="topbar-actions">${action}${gear}</div>`;
   }
 
   /* ---------------- 지도 ---------------- */
@@ -1105,7 +1128,7 @@
   /* ---------------- 이력(감사 로그) ---------------- */
   const ACTION_LABEL = { create: '작성', update: '수정', delete: '삭제' };
   const ACTION_ICON = { create: '+', update: '✎', delete: '🗑' };
-  const TARGET_LABEL = { account: '영업처', visit_log: '방문 기록', sales_rep: '담당자' };
+  const TARGET_LABEL = { account: '영업처', visit_log: '방문 기록', sales_rep: '담당자', inventory_log: '재고 기록', payment_log: '입금·청구' };
 
   function filteredActivity() {
     let list = S.activity.slice();
@@ -1135,6 +1158,9 @@
     return rows.join('');
   }
 
+  const displayKeysFor = (targetType) =>
+    targetType === 'account' ? ACCOUNT_DISPLAY : targetType === 'visit_log' ? LOG_DISPLAY : targetType === 'inventory_log' ? INV_DISPLAY : targetType === 'payment_log' ? PAY_DISPLAY : REP_DISPLAY;
+
   function snapshotHtml(l) {
     const snap = l.snapshot || null;
     if (!snap) return '';
@@ -1148,18 +1174,32 @@
     }
     if (l.action === 'create') {
       const after = snap.after || {};
-      const keys = l.target_type === 'account' ? ACCOUNT_DISPLAY : l.target_type === 'visit_log' ? LOG_DISPLAY : REP_DISPLAY;
+      const keys = displayKeysFor(l.target_type);
       return `<details class="act-snap"><summary>등록 내용 보기</summary><div class="snap-box">${snapshotFieldsHtml(after, keys)}</div></details>`;
     }
     if (l.action === 'delete') {
       const rec = snap.record || {};
-      const keys = l.target_type === 'account' ? ACCOUNT_DISPLAY : l.target_type === 'visit_log' ? LOG_DISPLAY : REP_DISPLAY;
+      const keys = displayKeysFor(l.target_type);
       let html = `<div class="snap-box">${snapshotFieldsHtml(rec, keys)}${snap.record && snap.record.created_by ? snapRow('작성자', esc(snap.record.created_by)) : ''}${snap.record && snap.record.updated_by ? snapRow('수정자', esc(snap.record.updated_by)) : ''}</div>`;
       const rel = Array.isArray(snap.related_visit_logs) ? snap.related_visit_logs : [];
       if (rel.length) {
         html += `<div class="snap-related">함께 삭제된 방문 기록 ${rel.length}건</div>`;
         html += rel
           .map((r) => `<div class="snap-rel-item">${esc(r.visit_date || '날짜 없음')} · ${esc(r.title || r.log_type || '기록')}${r.rep_name ? ` · ${esc(r.rep_name)}` : ''}${r.content ? `<br>${esc(String(r.content).slice(0, 120))}` : ''}</div>`)
+          .join('');
+      }
+      const relInv = Array.isArray(snap.related_inventory_logs) ? snap.related_inventory_logs : [];
+      if (relInv.length) {
+        html += `<div class="snap-related">함께 삭제된 재고 기록 ${relInv.length}건</div>`;
+        html += relInv
+          .map((r) => `<div class="snap-rel-item">${esc(r.moved_at || '날짜 없음')} · ${esc(r.item || '')} ${esc(r.move_type || '')} ${esc(String(r.qty || ''))}개${r.note ? ` · ${esc(String(r.note).slice(0, 100))}` : ''}</div>`)
+          .join('');
+      }
+      const relPay = Array.isArray(snap.related_payment_logs) ? snap.related_payment_logs : [];
+      if (relPay.length) {
+        html += `<div class="snap-related">함께 삭제된 입금·청구 ${relPay.length}건</div>`;
+        html += relPay
+          .map((r) => `<div class="snap-rel-item">${esc(r.entry_date || '날짜 없음')} · ${esc(r.entry_type || '')} ${esc(won(r.amount))}원${r.method ? ` · ${esc(r.method)}` : ''}${r.note ? ` · ${esc(String(r.note).slice(0, 100))}` : ''}</div>`)
           .join('');
       }
       return `<details class="act-snap"><summary>삭제된 내용 보기</summary>${html}</details>`;
@@ -1264,7 +1304,7 @@
           <button type="button" data-act="edit-display-name">표시 이름 수정</button>
           <button type="button" class="ghost" data-act="logout">로그아웃</button>
         </div>
-        <div class="cw-sub" style="margin-top:10px">이 계정으로 영업처·방문 기록을 등록·수정·삭제하면 <b>${esc(me.display_name || '')}</b> 님 이름으로 자동 기록됩니다.</div>
+        <div class="cw-sub" style="margin-top:10px">이 계정으로 영업처·방문 기록·재고·입금/청구를 등록·수정·삭제하면 <b>${esc(me.display_name || '')}</b> 님 이름으로 자동 기록됩니다.</div>
       </section>
 
       <section class="section">
@@ -1277,8 +1317,8 @@
       <section class="section">
         <div class="info">
           <div class="settings-note">
-            · 상단의 <b>내 이름</b> 배지가 지금 로그인한 계정이에요. 눌러서 이 설정 화면으로 올 수 있습니다.<br>
-            · 영업처·방문 기록·담당자의 <b>등록·수정·삭제</b>는 <b>DB(서버) 트리거</b>가 로그인한 본인 이름으로 자동 기록해요. 앱을 조작해도 다른 이름으로 쓰거나 이력을 바꿀 수 없습니다.<br>
+            · 오른쪽 위 <b>⚙ 설정</b> 버튼으로 어느 화면에서든 이 설정 화면을 열 수 있어요. 지금 로그인한 계정은 위 <b>내 계정</b>에 표시됩니다.<br>
+            · 영업처·방문 기록·재고·입금/청구·담당자의 <b>등록·수정·삭제</b>는 <b>DB(서버) 트리거</b>가 로그인한 본인 이름으로 자동 기록해요. 앱을 조작해도 다른 이름으로 쓰거나 이력을 바꿀 수 없습니다.<br>
             · <b>영업 담당자·영업한 사람</b> 드롭다운은 실제로 영업을 뛴 사람을 표시하는 태그예요(작성자 기록과는 별개).<br>
             · 이미 기록에 쓰인 담당자는 삭제할 수 없고 <b>비활성화</b>만 됩니다(과거 기록 보존).
           </div>
@@ -1328,7 +1368,7 @@
       <div class="auth-brand">
         <div class="auth-logo" aria-hidden="true">🌱</div>
         <h1>${esc(APP_TITLE)}</h1>
-        <p>영업처 · 지도 · 방문 · 이력</p>
+        <p>재고 · 입금 정산 · 영업처 · 지도 · 방문 · 이력</p>
       </div>`;
   }
 
@@ -1562,15 +1602,17 @@
     if (!S.auth || !S.profile) return;
     renderTopbar();
     const html =
-      S.tab === 'map'
-        ? mapView()
-        : S.tab === 'accounts'
-          ? accountsView()
-          : S.tab === 'visits'
-            ? visitsView()
-            : S.tab === 'history'
-              ? historyView()
-              : settingsView();
+      S.tab === 'inventory'
+        ? inventoryView()
+        : S.tab === 'map'
+          ? mapView()
+          : S.tab === 'accounts'
+            ? accountsView()
+            : S.tab === 'visits'
+              ? visitsView()
+              : S.tab === 'history'
+                ? historyView()
+                : settingsView();
     view.innerHTML = html;
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === S.tab));
 
@@ -1591,6 +1633,16 @@
         const box = mq.closest('.search');
         if (box) box.classList.toggle('filled', !!S.mQ);
         updateMapMarkers();
+      });
+    }
+    const invq = $('#invq');
+    if (invq) {
+      invq.addEventListener('input', (e) => {
+        S.invQ = e.target.value;
+        const box = invq.closest('.search');
+        if (box) box.classList.toggle('filled', !!S.invQ);
+        const res = $('#inv-results');
+        if (res) res.innerHTML = inventoryResultsHtml();
       });
     }
     const hq = $('#hq');
@@ -2062,6 +2114,22 @@
     const createdStr = a.created_by || a.created_at ? `${esc(a.created_by || '—')}${a.created_at ? ` · ${esc(fmtDateTime(a.created_at))}` : ''}` : '';
     const updatedStr = a.updated_by || a.updated_at ? `${esc(a.updated_by || '—')}${a.updated_at ? ` · ${esc(fmtDateTime(a.updated_at))}` : ''}` : '';
     const coords = getAccountCoords(a);
+    const sMung = stockOf(a.id, '숙주');
+    const sBean = stockOf(a.id, '콩나물');
+    const bal = balanceOf(a.id);
+    const invMini = `
+      <div class="inv-mini card">
+        <div class="inv-mini-row">
+          <div><span>숙주</span><b>${won(sMung)}개</b></div>
+          <div><span>콩나물</span><b>${won(sBean)}개</b></div>
+          <div><span>미수금</span><b class="${bal > 0 ? 'red' : bal < 0 ? 'blue' : 'green'}">${bal > 0 ? won(bal) + '원' : bal < 0 ? '선입금 ' + won(-bal) + '원' : '정산 완료'}</b></div>
+        </div>
+        <div class="inv-mini-btns">
+          <button type="button" data-act="inv-add" data-id="${esc(a.id)}" data-detail="1">재고 기록</button>
+          <button type="button" data-act="inv-return" data-id="${esc(a.id)}" data-detail="1">반품·교체</button>
+          <button type="button" data-act="pay-add" data-id="${esc(a.id)}" data-detail="1">입금 등록</button>
+        </div>
+      </div>`;
 
     const body = `
       <div class="detail-head">
@@ -2072,6 +2140,7 @@
           ${coords ? `<button type="button" class="rep-badge" style="border:0" data-act="show-on-map" data-id="${a.id}">📍 지도에서 보기</button>` : ''}
         </div>
       </div>
+      ${invMini}
       ${
         a.phone
           ? `<div class="call-row"><a class="call-btn" href="tel:${esc(a.phone.replace(/[^0-9+]/g, ''))}">${ICON.phone}전화 걸기</a>
@@ -2275,7 +2344,7 @@
   }
 
   /* ----- 검색형 영업처 선택 ----- */
-  function accountPickerHtml(accId) {
+  function accountPickerHtml(accId, placeholder) {
     const sel = accId ? S.accounts.find((a) => a.id === accId) : null;
     const selLabel = sel ? `${sel.name}${sel.region ? ' · ' + sel.region : ''}` : '';
     return `
@@ -2283,7 +2352,7 @@
         <label>영업처</label>
         <input type="hidden" name="account_id" value="${esc(accId || '')}">
         <div class="acc-pick-box ${sel ? 'selected' : ''}">
-          <input type="search" class="acc-pick-q" placeholder="업체명·지역 검색 (선택 안 해도 됨)" value="${esc(selLabel)}" autocomplete="off">
+          <input type="search" class="acc-pick-q" placeholder="${esc(placeholder || '업체명·지역 검색 (선택 안 해도 됨)')}" value="${esc(selLabel)}" autocomplete="off">
           <button type="button" class="acc-pick-clear" aria-label="선택 해제" title="선택 해제">×</button>
         </div>
         <div class="acc-pick-drop" hidden></div>
@@ -2362,6 +2431,675 @@
     wrap.addEventListener('click', (e) => {
       if (!root.contains(e.target)) drop.hidden = true;
     });
+  }
+
+  /* ============================================================
+   * v5: 재고(숙주·콩나물) + 입금·청구·미수금 정산
+   *  - inventory_logs : 초도깔기 / 보충 / 판매 / 반품폐기 / 교체입고 (stock_delta는 서버 트리거가 계산)
+   *  - payment_logs   : 청구 / 입금 / 차감,  미수금 = 청구 − 입금 − 차감
+   *  - 첫 화면(재고 탭)에 전체 재고·이번 달 반품·총 미수금·이번 달 입금 요약과 업체별 카드를 보여 준다.
+   * ============================================================ */
+  const INV_ITEMS = ['숙주', '콩나물'];
+  const MOVE_SIGN = { '초도깔기': 1, '보충': 1, '교체입고': 1, '판매': -1, '반품폐기': -1 };
+  const MOVE_SHORT = { '초도깔기': '초도', '보충': '보충', '판매': '판매', '반품폐기': '반품·폐기', '교체입고': '교체' };
+  const PAY_TYPES = ['청구', '입금', '차감'];
+  const PAY_METHODS = ['계좌이체', '현금', '카드', '기타'];
+  const MAX_INT4 = 2147483647;
+  const digitsOf = (s) => String(s == null ? '' : s).replace(/\D/g, '').replace(/^0+(?=\d)/, '');
+  const commaFmt = (s) => { const d = digitsOf(s); return d ? Number(d).toLocaleString('ko-KR') : ''; };
+  const intOf = (v) => { const d = digitsOf(v); if (!d) return 0; const n = Number(d); return Number.isFinite(n) ? n : 0; };
+  const itemCls = (item) => (item === '숙주' ? 'mung' : 'bean');
+  const moveCls = (mv) => ({ '초도깔기': 'in', '보충': 'in', '교체입고': 'swap', '판매': 'out', '반품폐기': 'bad' }[mv] || '');
+  const payCls = (tp) => (tp === '청구' ? 'charge' : tp === '입금' ? 'paid' : 'minus');
+
+  const invLogsOf = (accId, item) => S.inventory.filter((x) => x.account_id === accId && (!item || x.item === item));
+  const invDelta = (x) => {
+    const sd = Number(x.stock_delta);
+    if (Number.isFinite(sd) && sd !== 0) return sd;
+    return (MOVE_SIGN[x.move_type] || 0) * Number(x.qty || 0);
+  };
+  const stockOf = (accId, item) => invLogsOf(accId, item).reduce((s, x) => s + invDelta(x), 0);
+  function stockBreakdown(accId, item) {
+    const b = { '초도깔기': 0, '보충': 0, '교체입고': 0, '판매': 0, '반품폐기': 0 };
+    invLogsOf(accId, item).forEach((x) => { if (b[x.move_type] !== undefined) b[x.move_type] += Number(x.qty || 0); });
+    return b;
+  }
+  const breakdownText = (b) => ['초도깔기', '보충', '교체입고', '판매', '반품폐기'].filter((k) => b[k]).map((k) => `${MOVE_SHORT[k]} ${b[k]}`).join(' · ');
+  const payLogsOf = (accId) => S.payments.filter((x) => x.account_id === accId);
+  const payEffect = (p) => (p && p.entry_type === '청구' ? 1 : -1) * Number((p && p.amount) || 0);
+  const balanceOf = (accId) => payLogsOf(accId).reduce((s, p) => s + payEffect(p), 0);
+  const hasReturnOf = (accId) => S.inventory.some((x) => x.account_id === accId && x.move_type === '반품폐기' && Number(x.qty || 0) > 0);
+  const curYM = () => todayISO().slice(0, 7);
+  const ymOf = (d) => String(d || '').slice(0, 7);
+
+  function invSummary() {
+    const ym = curYM();
+    let mung = 0, bean = 0, ret = 0, due = 0, paid = 0, dueCnt = 0;
+    S.accounts.forEach((a) => {
+      mung += stockOf(a.id, '숙주');
+      bean += stockOf(a.id, '콩나물');
+      const b = balanceOf(a.id);
+      if (b > 0) { due += b; dueCnt += 1; }
+    });
+    S.inventory.forEach((x) => { if (x.move_type === '반품폐기' && ymOf(x.moved_at) === ym) ret += Number(x.qty || 0); });
+    S.payments.forEach((p) => { if (p.entry_type === '입금' && ymOf(p.entry_date) === ym) paid += Number(p.amount || 0); });
+    return { mung, bean, ret, due, paid, dueCnt };
+  }
+
+  function invFilteredAccounts() {
+    const q = String(S.invQ || '').trim().toLowerCase();
+    const f = S.invFilter || 'all';
+    const rows = S.accounts.filter((a) => {
+      if (f === 'stock' && !(stockOf(a.id, '숙주') > 0 || stockOf(a.id, '콩나물') > 0)) return false;
+      if (f === 'due' && !(balanceOf(a.id) > 0)) return false;
+      if (f === 'return' && !hasReturnOf(a.id)) return false;
+      if (q) {
+        const hay = [a.name, a.region, a.industry, a.address, a.phone].filter(Boolean).join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const decorated = rows.map((a) => {
+      const active =
+        stockOf(a.id, '숙주') > 0 || stockOf(a.id, '콩나물') > 0 || balanceOf(a.id) !== 0 ||
+        invLogsOf(a.id).length > 0 || payLogsOf(a.id).length > 0;
+      return { a, rank: active ? 0 : 1 };
+    });
+    decorated.sort((x, y) => (x.rank !== y.rank ? x.rank - y.rank : String(x.a.name || '').localeCompare(String(y.a.name || ''), 'ko')));
+    return decorated.map((d) => d.a);
+  }
+
+  function invStockLine(a, item) {
+    const qty = stockOf(a.id, item);
+    const txt = breakdownText(stockBreakdown(a.id, item));
+    return `<div class="inv-line">
+      <span class="inv-item ${itemCls(item)}">${esc(item)}</span>
+      <b class="inv-qty ${qty < 0 ? 'neg' : qty === 0 ? 'zero' : ''}">${won(qty)}개</b>
+      <span class="inv-break ${txt ? '' : 'none'}">${txt ? esc(txt) : '기록 없음'}</span>
+    </div>`;
+  }
+
+  function invBalHtml(a) {
+    const bal = balanceOf(a.id);
+    if (bal > 0) return `<span class="inv-due">미수금 <b>${won(bal)}원</b></span>`;
+    if (bal < 0) return `<span class="inv-over">선입금 <b>${won(-bal)}원</b></span>`;
+    return `<span class="inv-paid">정산 완료</span>`;
+  }
+
+  function invCardHtml(a) {
+    const meta = [a.region, a.industry].filter(Boolean).map(esc).join(' · ');
+    return `<article class="inv-card card" data-acc="${esc(a.id)}">
+      <button type="button" class="inv-card-head" data-act="inv-detail" data-id="${esc(a.id)}">
+        <span class="inv-card-name-w"><span class="inv-card-name">${esc(a.name)}</span>${meta ? `<span class="inv-card-meta">${meta}</span>` : ''}</span>
+        ${ICON.chev}
+      </button>
+      <div class="inv-lines">
+        ${invStockLine(a, '숙주')}
+        ${invStockLine(a, '콩나물')}
+      </div>
+      <div class="inv-card-bal">
+        <span class="inv-bal-k">정산</span>
+        ${invBalHtml(a)}
+      </div>
+      <div class="inv-btns">
+        <button type="button" class="inv-btn primary" data-act="inv-add" data-id="${esc(a.id)}">재고 기록</button>
+        <button type="button" class="inv-btn warn" data-act="inv-return" data-id="${esc(a.id)}">반품·교체</button>
+        <button type="button" class="inv-btn green" data-act="pay-add" data-id="${esc(a.id)}">입금 등록</button>
+        <button type="button" class="inv-btn" data-act="inv-detail" data-id="${esc(a.id)}">상세 내역</button>
+      </div>
+    </article>`;
+  }
+
+  function inventoryResultsHtml() {
+    const list = invFilteredAccounts();
+    const filtered = S.invFilter !== 'all' || !!String(S.invQ || '').trim();
+    return `<div class="section" style="margin-top:12px">
+      <div class="section-head"><h2>업체별 재고·정산<span class="count">${list.length}곳</span></h2><span class="more">${filtered ? '검색·필터 결과' : '기록 있는 곳 먼저'}</span></div>
+      ${
+        list.length
+          ? `<div class="inv-list">${list.map(invCardHtml).join('')}</div>`
+          : S.accounts.length
+            ? `<div class="list"><div class="empty"><b>조건에 맞는 업체 없음</b>검색어나 필터를 바꿔 보세요</div></div>`
+            : `<div class="list"><div class="empty"><b>등록된 영업처가 없어요</b>영업처 탭에서 업체를 먼저 등록한 뒤 재고·입금을 기록해 보세요</div></div>`
+      }
+    </div>`;
+  }
+
+  function inventoryView() {
+    const sum = invSummary();
+    const cnt = (key) => S.accounts.filter((a) => {
+      if (key === 'stock') return stockOf(a.id, '숙주') > 0 || stockOf(a.id, '콩나물') > 0;
+      if (key === 'due') return balanceOf(a.id) > 0;
+      if (key === 'return') return hasReturnOf(a.id);
+      return true;
+    }).length;
+    const chip = (key, label, n) =>
+      `<button class="chip ${S.invFilter === key ? 'active' : ''}" data-act="inv-filter" data-filter="${key}">${label} <span class="n">${n}</span></button>`;
+    return `
+      <section class="inv-summary card">
+        <div class="inv-sum-top">
+          <span class="inv-sum-k">전체 깔린 재고</span>
+          <span class="inv-sum-ret">이번 달 반품·폐기 <b>${won(sum.ret)}개</b></span>
+        </div>
+        <div class="inv-stock-row">
+          <div class="inv-stock-box mung"><span class="k">숙주</span><span class="v">${won(sum.mung)}<small>개</small></span></div>
+          <div class="inv-stock-box bean"><span class="k">콩나물</span><span class="v">${won(sum.bean)}<small>개</small></span></div>
+        </div>
+        <div class="inv-due-row">
+          <div class="inv-due-main"><span class="k">총 미수금</span><b class="due ${sum.due > 0 ? 'red' : ''}">${won(sum.due)}원</b></div>
+          <div class="inv-paid-main"><span class="k">이번 달 입금</span><b>${won(sum.paid)}원</b></div>
+        </div>
+      </section>
+      <div class="quick inv-quick">
+        <button class="primary" data-act="inv-add">${ICON.plus}재고 기록</button>
+        <button class="green" data-act="pay-add" data-type="입금">${ICON.pay}입금/청구</button>
+      </div>
+      <div class="search ${S.invQ ? 'filled' : ''}" style="margin-top:12px">
+        ${ICON.search}
+        <input id="invq" type="search" inputmode="search" placeholder="업체명·지역 검색" value="${esc(S.invQ || '')}">
+        <button class="clear" data-act="clear-invq" aria-label="지우기">×</button>
+      </div>
+      <div class="chips">
+        ${chip('all', '전체', S.accounts.length)}
+        ${chip('stock', '재고 있음', cnt('stock'))}
+        ${chip('due', '미수금 있음', cnt('due'))}
+        ${chip('return', '반품 있음', cnt('return'))}
+      </div>
+      <div id="inv-results">${inventoryResultsHtml()}</div>
+    `;
+  }
+
+  function parsePrice(text) {
+    const m = String(text == null ? '' : text).replace(/,/g, '').match(/\d+/g);
+    if (!m || !m.length) return 0;
+    const nums = m.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+    return nums.length ? Math.max(...nums) : 0;
+  }
+  const priceFieldOf = (acc, item) => (acc ? parsePrice(item === '숙주' ? acc.mung_price : acc.bean_price) : 0);
+
+  function reopenDetailIfPossible(aid) {
+    closeSheet(true);
+    if (aid && S.accounts.some((a) => a.id === aid)) openStockDetail(aid);
+    else render();
+  }
+
+  /* ----- + 재고 기록 모달 (신규/수정, 반품·교체 묶음 포함) ----- */
+  function openStockForm({ accountId, editId, mode, returnDetail } = {}) {
+    const editRow = editId ? S.inventory.find((x) => x.id === editId) : null;
+    if (editId && !editRow) return;
+    const accId0 = editRow ? editRow.account_id : accountId || '';
+    let item = editRow ? editRow.item : '숙주';
+    let move = editRow ? editRow.move_type : mode === 'return' ? '반품·교체' : '초도깔기';
+    const isSwap = () => move === '반품·교체';
+    const canSettle = () => !editRow && !isSwap() && ['초도깔기', '보충', '판매'].includes(move);
+    const ruleFor = () =>
+      isSwap()
+        ? '상한이 생긴 수량만큼 반품·폐기로 빼고, 새로 깔아준 수량만큼 교체입고로 다시 채워요. 두 건이 한 번에 기록됩니다.'
+        : move === '초도깔기' ? '처음으로 업체에 깔아주는 수량이에요. 재고가 + 늘어나요.'
+        : move === '보충' ? '나간 만큼 다시 채워주는 수량이에요. 재고가 + 늘어나요.'
+        : move === '판매' ? '업체에서 실제로 나간 수량이에요. 재고가 − 줄어요.'
+        : move === '반품폐기' ? '상해서 반품·폐기한 수량이에요. 재고가 − 줄어요.'
+        : '반품 대신 새로 깔아준 수량이에요. 재고가 + 늘어나요.';
+    const moveBtn = (m, label) => {
+      const cls = move === m ? (MOVE_SIGN[m] > 0 ? 'on plus' : 'on minus') : '';
+      return `<button type="button" class="move-btn ${cls}" data-st-move="${m}">${esc(label)}</button>`;
+    };
+    const moveBtns = editRow
+      ? [moveBtn('초도깔기', '초도깔기 (+)'), moveBtn('보충', '보충 (+)'), moveBtn('판매', '판매 (−)'), moveBtn('반품폐기', '반품폐기 (−)'), moveBtn('교체입고', '교체입고 (+)')].join('')
+      : [
+          moveBtn('초도깔기', '초도깔기 (+)'),
+          moveBtn('보충', '보충 (+)'),
+          moveBtn('판매', '판매 (−)'),
+          moveBtn('반품폐기', '반품폐기 (−)'),
+          `<button type="button" class="move-btn wide ${isSwap() ? 'on swap' : ''}" data-st-move="반품·교체">반품·교체 <small>상한 빼고 새로 깔기</small></button>`,
+        ].join('');
+
+    const initAcc = accId0 ? S.accounts.find((a) => a.id === accId0) : null;
+    const initPrice = editRow ? (editRow.unit_price != null ? Number(editRow.unit_price) : 0) : priceFieldOf(initAcc, item);
+
+    const body = `<form id="stockForm" novalidate>
+      ${accountPickerHtml(accId0, '업체명·지역 검색 (꼭 선택)')}
+      <div class="field">
+        <label>품목</label>
+        <div class="seg" id="stItemSeg" role="group" aria-label="품목">
+          ${INV_ITEMS.map((it) => `<button type="button" class="seg-btn ${it === item ? 'on ' + itemCls(it) : ''}" data-st-item="${it}">${esc(it)}</button>`).join('')}
+        </div>
+      </div>
+      <div class="field">
+        <label>구분</label>
+        <div class="move-grid" id="stMoveGrid">${moveBtns}</div>
+        <div class="hint" id="stRule" style="margin-top:6px">${esc(ruleFor())}</div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label id="stQtyLabel" for="stQty">${isSwap() ? '상한 수량(반품)' : '수량'}</label><input id="stQty" type="number" inputmode="numeric" min="1" step="1" placeholder="예) 20" value="${editRow ? editRow.qty : ''}"></div>
+        <div class="field"><label for="stDate">날짜</label><input id="stDate" type="date" value="${editRow ? editRow.moved_at || todayISO() : todayISO()}"></div>
+      </div>
+      <div class="field" id="stRepWrap" ${isSwap() ? '' : 'hidden'}>
+        <label for="stRepQty">새로 깔아준 수량(교체)</label>
+        <input id="stRepQty" type="number" inputmode="numeric" min="1" step="1" placeholder="상한 수량과 같은 수량">
+        <div class="hint">기본은 상한 수량과 같은 수량으로 다시 깝니다. 다르게 깔았을 때만 고치세요.</div>
+      </div>
+      <div class="field">
+        <label for="stPrice">단가(원) · 선택</label>
+        <input id="stPrice" type="text" inputmode="numeric" placeholder="단가가 없으면 비워 두세요" value="${initPrice ? initPrice.toLocaleString('ko-KR') : ''}">
+        <div class="hint" id="stPriceHint">업체의 ${item === '숙주' ? '숙주' : '콩나물'} 단가를 자동으로 채워요. 다르면 고쳐도 돼요.</div>
+      </div>
+      <div class="field">
+        <label for="stNote">메모 · 선택</label>
+        <input id="stNote" type="text" maxlength="200" placeholder="예) 도마동 2차 방문" value="${editRow ? esc(editRow.note || '') : ''}">
+      </div>
+      <div class="inv-preview" id="stPreviewBox">
+        <span class="pv-k">기록 후 예상 재고</span>
+        <b class="pv-v" id="stPreview">—</b>
+        <span class="pv-sub" id="stPreviewSub"></span>
+      </div>
+      <div class="settle-box" id="stSettleBox" ${canSettle() ? '' : 'hidden'}>
+        <label class="check"><input type="checkbox" id="stSettleChk"><span class="box"><svg viewBox="0 0 24 24"><path d="m5 12 5 5L19 7"/></svg></span>정산 금액도 함께 청구 기록</label>
+        <div class="settle-amt">
+          <label for="stSettle">청구 금액(원)</label>
+          <input id="stSettle" type="text" inputmode="numeric" placeholder="수량 × 단가" disabled>
+        </div>
+        <div class="hint" id="stSettleHint">체크하면 이 재고 기록과 함께 입금·미수금 장부에 청구로 남아요.</div>
+      </div>
+    </form>`;
+    const foot = `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">취소</button><button class="btn-primary" type="submit" form="stockForm">${editRow ? '수정 저장' : isSwap() ? '반품·교체 저장' : '기록 저장'}</button></div>${editRow ? `<button type="button" class="danger-btn" data-act="del-inventory" data-id="${esc(editRow.id)}">삭제</button>` : ''}`;
+    openSheet({
+      title: editRow ? '재고 기록 수정' : isSwap() ? '반품·교체 기록' : '재고 기록',
+      body,
+      foot,
+      onMount: (wrap) => {
+        const form = wrap.querySelector('#stockForm');
+        const q = (sel) => wrap.querySelector(sel);
+        const qtyEl = q('#stQty');
+        const repEl = q('#stRepQty');
+        const dateEl = q('#stDate');
+        const priceEl = q('#stPrice');
+        const noteEl = q('#stNote');
+        const chk = q('#stSettleChk');
+        const settleEl = q('#stSettle');
+        const settleHint = q('#stSettleHint');
+        const prevEl = q('#stPreview');
+        const prevSub = q('#stPreviewSub');
+        const prevBox = q('#stPreviewBox');
+        const qtyLabel = q('#stQtyLabel');
+        const ruleEl = q('#stRule');
+        const repWrap = q('#stRepWrap');
+        const settleBox = q('#stSettleBox');
+        let repTouched = false;
+        let settleTouched = false;
+
+        const accNow = () => {
+          const id = q('input[name="account_id"]').value;
+          return id ? S.accounts.find((a) => a.id === id) || null : null;
+        };
+        const qtyVal = () => Math.max(0, parseInt(qtyEl.value, 10) || 0);
+        const repVal = () => Math.max(0, parseInt(repEl.value, 10) || 0);
+        const deltaNow = () => {
+          const n = qtyVal();
+          if (isSwap()) return -n + (repVal() || n);
+          return (MOVE_SIGN[move] || 0) * n;
+        };
+        const updateSettle = () => {
+          if (!canSettle()) return;
+          const amt = qtyVal() * intOf(priceEl.value);
+          if (!settleTouched) settleEl.value = amt ? amt.toLocaleString('ko-KR') : '';
+          const sv = intOf(settleEl.value);
+          settleHint.textContent = chk.checked
+            ? `이 재고 기록과 함께 청구 ${won(sv)}원이 입금·미수금 장부에 남아요.`
+            : '체크하면 이 재고 기록과 함께 입금·미수금 장부에 청구로 남아요.';
+        };
+        const updatePreview = () => {
+          const acc = accNow();
+          prevBox.classList.remove('neg');
+          if (!acc) {
+            prevEl.textContent = '—';
+            prevSub.textContent = '영업처를 검색해 선택하면 예상 재고가 표시돼요';
+            updateSettle();
+            return;
+          }
+          const cur = stockOf(acc.id, item);
+          const excluding = editRow && editRow.account_id === acc.id && editRow.item === item ? invDelta(editRow) : 0;
+          const base = cur - excluding;
+          const after = base + deltaNow();
+          prevEl.textContent = `${won(after)}개`;
+          prevSub.textContent = `${editRow ? '기록 전' : '현재'} ${won(base)}개 → ${won(after)}개${after < 0 ? ' · 깔린 재고보다 많이 나가요' : ''}`;
+          if (after < 0) prevBox.classList.add('neg');
+          updateSettle();
+        };
+        const applyMoveUI = () => {
+          wrap.querySelectorAll('[data-st-move]').forEach((b) => {
+            const m = b.dataset.stMove;
+            b.classList.remove('on', 'plus', 'minus', 'swap');
+            if (m === move) {
+              b.classList.add('on');
+              b.classList.add(m === '반품·교체' ? 'swap' : MOVE_SIGN[m] > 0 ? 'plus' : 'minus');
+            }
+          });
+          qtyLabel.textContent = isSwap() ? '상한 수량(반품)' : '수량';
+          repWrap.hidden = !isSwap();
+          if (isSwap() && !repTouched) repEl.value = qtyEl.value;
+          settleBox.hidden = !canSettle();
+          ruleEl.textContent = ruleFor();
+          updatePreview();
+        };
+
+        bindAccountPicker(wrap, (aid) => {
+          const acc = S.accounts.find((a) => a.id === aid);
+          if (acc) {
+            const p = priceFieldOf(acc, item);
+            priceEl.value = p ? p.toLocaleString('ko-KR') : '';
+            settleTouched = false;
+          }
+          updatePreview();
+        });
+
+        wrap.querySelectorAll('[data-st-item]').forEach((b) =>
+          b.addEventListener('click', () => {
+            if (item === b.dataset.stItem) return;
+            item = b.dataset.stItem;
+            wrap.querySelectorAll('[data-st-item]').forEach((x) => {
+              x.classList.toggle('on', x.dataset.stItem === item);
+              x.classList.toggle('mung', x.dataset.stItem === item && itemCls(item) === 'mung');
+              x.classList.toggle('bean', x.dataset.stItem === item && itemCls(item) === 'bean');
+            });
+            const acc = accNow();
+            if (acc) {
+              const p = priceFieldOf(acc, item);
+              priceEl.value = p ? p.toLocaleString('ko-KR') : '';
+              settleTouched = false;
+            }
+            q('#stPriceHint').textContent = `업체의 ${item === '숙주' ? '숙주' : '콩나물'} 단가를 자동으로 채워요. 다르면 고쳐도 돼요.`;
+            updatePreview();
+          })
+        );
+        wrap.querySelectorAll('[data-st-move]').forEach((b) =>
+          b.addEventListener('click', () => {
+            if (move === b.dataset.stMove) return;
+            move = b.dataset.stMove;
+            if (isSwap()) { repTouched = false; repEl.value = qtyEl.value; }
+            applyMoveUI();
+          })
+        );
+        qtyEl.addEventListener('input', () => {
+          if (isSwap() && !repTouched) repEl.value = qtyEl.value;
+          updatePreview();
+        });
+        repEl.addEventListener('input', () => { repTouched = true; updatePreview(); });
+        priceEl.addEventListener('input', () => { priceEl.value = commaFmt(priceEl.value); settleTouched = false; updatePreview(); });
+        settleEl.addEventListener('input', () => { settleEl.value = commaFmt(settleEl.value); settleTouched = true; updateSettle(); });
+        chk.addEventListener('change', () => {
+          settleEl.disabled = !chk.checked;
+          updateSettle();
+          if (chk.checked) settleEl.focus();
+        });
+        updatePreview();
+
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const aid = q('input[name="account_id"]').value;
+          const acc = aid ? S.accounts.find((a) => a.id === aid) : null;
+          if (!acc) return toast('영업처를 검색해 선택해 주세요');
+          const qtyN = qtyVal();
+          if (!(qtyN > 0)) return toast('수량을 1 이상 입력해 주세요');
+          const date = dateEl.value || todayISO();
+          const priceN = intOf(priceEl.value);
+          if (priceN > MAX_INT4) return toast('단가가 너무 커요');
+          const note = String(noteEl.value || '').trim() || null;
+          const priceOrNull = priceN > 0 ? priceN : null;
+          let settleAmt = 0;
+          if (!editRow && chk.checked) {
+            settleAmt = intOf(settleEl.value);
+            if (!(settleAmt > 0)) return toast('청구 금액을 입력해 주세요');
+            if (settleAmt > MAX_INT4) return toast('청구 금액이 너무 커요');
+          }
+          const btn = wrap.querySelector('button[type="submit"]');
+          if (btn) btn.disabled = true;
+          try {
+            if (editRow) {
+              const row = { account_id: aid, item, move_type: move, qty: qtyN, stock_delta: (MOVE_SIGN[move] || 0) * qtyN, unit_price: priceOrNull, moved_at: date, note };
+              await rest(`/inventory_logs?id=eq.${enc(editRow.id)}`, { method: 'PATCH', body: row });
+            } else if (isSwap()) {
+              const repN = repVal() || qtyN;
+              const rows = [
+                { account_id: aid, item, move_type: '반품폐기', qty: qtyN, stock_delta: -qtyN, unit_price: priceOrNull, moved_at: date, note },
+                { account_id: aid, item, move_type: '교체입고', qty: repN, stock_delta: repN, unit_price: priceOrNull, moved_at: date, note },
+              ];
+              await rest('/inventory_logs', { method: 'POST', body: rows, prefer: 'return=representation' });
+            } else {
+              const row = { account_id: aid, item, move_type: move, qty: qtyN, stock_delta: (MOVE_SIGN[move] || 0) * qtyN, unit_price: priceOrNull, moved_at: date, note };
+              await insertRow('inventory_logs', row);
+            }
+            let payFailed = '';
+            if (settleAmt > 0) {
+              try {
+                await insertRow('payment_logs', { account_id: aid, entry_type: '청구', amount: settleAmt, method: null, entry_date: date, note: `${item} ${move} ${qtyN}개 청구` });
+              } catch (err2) {
+                payFailed = String(err2.message || err2);
+              }
+            }
+            await loadAll();
+            if (returnDetail) reopenDetailIfPossible(aid);
+            else { closeSheet(); render(); }
+            if (payFailed) toast('재고는 저장됐지만 청구 기록은 실패했어요: ' + payFailed.slice(0, 60));
+            else if (editRow) toast('재고 기록을 수정했어요');
+            else if (isSwap()) toast(`반품 ${qtyN}개 · 교체 ${repVal() || qtyN}개를 기록했어요`);
+            else if (settleAmt > 0) toast(`재고 기록 + 청구 ${won(settleAmt)}원을 함께 남겼어요`);
+            else toast('재고 기록을 저장했어요');
+          } catch (err) {
+            toast('저장 실패: ' + err.message);
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
+  /* ----- + 입금/청구 모달 ----- */
+  function openPaymentForm({ accountId, editId, entryType, returnDetail } = {}) {
+    const editRow = editId ? S.payments.find((x) => x.id === editId) : null;
+    if (editId && !editRow) return;
+    const accId0 = editRow ? editRow.account_id : accountId || '';
+    let ptype = editRow ? editRow.entry_type : PAY_TYPES.includes(entryType) ? entryType : '입금';
+    const method0 = editRow && editRow.method ? editRow.method : '';
+    const methods = !method0 || PAY_METHODS.includes(method0) ? PAY_METHODS : [method0, ...PAY_METHODS];
+    const ruleFor = () =>
+      ptype === '청구' ? '외상으로 나간 물건값을 청구로 올려요. 미수금이 그만큼 늘어요.'
+      : ptype === '입금' ? '받은 돈이에요. 미수금이 그만큼 줄어요.'
+      : '할인·반품 등으로 빼 줄 금액이에요. 미수금이 그만큼 줄어요.';
+    const body = `<form id="payForm" novalidate>
+      ${accountPickerHtml(accId0, '업체명·지역 검색 (꼭 선택)')}
+      <div class="field">
+        <label>구분</label>
+        <div class="seg seg-3" id="payTypeSeg" role="group" aria-label="구분">
+          ${PAY_TYPES.map((t) => `<button type="button" class="seg-btn ${t === ptype ? 'on ' + payCls(t) : ''}" data-pay-type="${t}">${esc(t)}</button>`).join('')}
+        </div>
+        <div class="hint" id="payRule" style="margin-top:6px">${esc(ruleFor())}</div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label for="payAmt">금액(원)</label><input id="payAmt" type="text" inputmode="numeric" placeholder="예) 50,000" value="${editRow ? Number(editRow.amount || 0).toLocaleString('ko-KR') : ''}"></div>
+        <div class="field"><label for="payDate">날짜</label><input id="payDate" type="date" value="${editRow ? editRow.entry_date || todayISO() : todayISO()}"></div>
+      </div>
+      <div class="field">
+        <label for="payMethod">방법 · 선택</label>
+        <select id="payMethod">
+          <option value="">선택 안 함</option>
+          ${methods.map((m) => `<option value="${esc(m)}" ${m === method0 ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field">
+        <label for="payNote">메모 · 선택</label>
+        <input id="payNote" type="text" maxlength="200" placeholder="예) 1월분 입금" value="${editRow ? esc(editRow.note || '') : ''}">
+      </div>
+      <div class="bal-preview" id="payPreviewBox">
+        <div class="bp-col"><span class="bp-k" id="payPreviewFromK">${editRow ? '기록 전 미수금' : '현재 미수금'}</span><b class="bp-v" id="payPreviewFrom">—</b></div>
+        <span class="bp-arrow">→</span>
+        <div class="bp-col"><span class="bp-k" id="payPreviewToK">${editRow ? '수정 후 미수금' : '반영 후 미수금'}</span><b class="bp-v" id="payPreviewTo">—</b></div>
+        <div class="bp-sub" id="payPreviewSub"></div>
+      </div>
+    </form>`;
+    const foot = `<div class="sheet-actions"><button type="button" class="btn-secondary" data-act="close-sheet">취소</button><button class="btn-primary" type="submit" form="payForm">${editRow ? '수정 저장' : '기록 저장'}</button></div>${editRow ? `<button type="button" class="danger-btn" data-act="del-payment" data-id="${esc(editRow.id)}">삭제</button>` : ''}`;
+    openSheet({
+      title: editRow ? '입금·청구 수정' : '입금/청구 기록',
+      body,
+      foot,
+      onMount: (wrap) => {
+        const form = wrap.querySelector('#payForm');
+        const q = (sel) => wrap.querySelector(sel);
+        const amtEl = q('#payAmt');
+        const dateEl = q('#payDate');
+        const methodEl = q('#payMethod');
+        const noteEl = q('#payNote');
+        const fromEl = q('#payPreviewFrom');
+        const toEl = q('#payPreviewTo');
+        const subEl = q('#payPreviewSub');
+        const ruleEl = q('#payRule');
+        const accNow = () => {
+          const id = q('input[name="account_id"]').value;
+          return id ? S.accounts.find((a) => a.id === id) || null : null;
+        };
+        const fmtBal = (n) => `${won(n)}원`;
+        const updatePreview = () => {
+          const acc = accNow();
+          toEl.classList.remove('red', 'green');
+          if (!acc) {
+            fromEl.textContent = '—';
+            toEl.textContent = '—';
+            subEl.textContent = '영업처를 검색해 선택하면 미수금 미리보기가 표시돼요';
+            return;
+          }
+          let base = balanceOf(acc.id);
+          if (editRow && editRow.account_id === acc.id) base -= payEffect(editRow);
+          const amt = intOf(amtEl.value);
+          const eff = (ptype === '청구' ? 1 : -1) * amt;
+          const after = base + eff;
+          fromEl.textContent = fmtBal(base);
+          toEl.textContent = fmtBal(after);
+          toEl.classList.add(after > 0 ? 'red' : 'green');
+          subEl.textContent = after > 0 ? '미수금이 남아요' : after === 0 ? '정산 완료' : `선입금 ${won(-after)}원`;
+        };
+        bindAccountPicker(wrap, () => updatePreview());
+        wrap.querySelectorAll('[data-pay-type]').forEach((b) =>
+          b.addEventListener('click', () => {
+            if (ptype === b.dataset.payType) return;
+            ptype = b.dataset.payType;
+            wrap.querySelectorAll('[data-pay-type]').forEach((x) => {
+              x.classList.remove('on', 'paid', 'charge', 'minus');
+              if (x.dataset.payType === ptype) { x.classList.add('on'); x.classList.add(payCls(ptype)); }
+            });
+            ruleEl.textContent = ruleFor();
+            updatePreview();
+          })
+        );
+        amtEl.addEventListener('input', () => {
+          const d = digitsOf(amtEl.value).slice(0, 12);
+          amtEl.value = d ? Number(d).toLocaleString('ko-KR') : '';
+          updatePreview();
+        });
+        updatePreview();
+
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const aid = q('input[name="account_id"]').value;
+          const acc = aid ? S.accounts.find((a) => a.id === aid) : null;
+          if (!acc) return toast('영업처를 검색해 선택해 주세요');
+          const amt = intOf(amtEl.value);
+          if (!(amt > 0)) return toast('금액을 1원 이상 입력해 주세요');
+          if (amt > MAX_INT4) return toast('금액이 너무 커요');
+          const date = dateEl.value || todayISO();
+          const row = { account_id: aid, entry_type: ptype, amount: amt, method: methodEl.value || null, entry_date: date, note: String(noteEl.value || '').trim() || null };
+          const btn = wrap.querySelector('button[type="submit"]');
+          if (btn) btn.disabled = true;
+          try {
+            if (editRow) await rest(`/payment_logs?id=eq.${enc(editRow.id)}`, { method: 'PATCH', body: row });
+            else await insertRow('payment_logs', row);
+            await loadAll();
+            if (returnDetail) reopenDetailIfPossible(aid);
+            else { closeSheet(); render(); }
+            toast(editRow ? '정산 기록을 수정했어요' : `${ptype} ${won(amt)}원을 기록했어요`);
+          } catch (err) {
+            toast('저장 실패: ' + err.message);
+          } finally {
+            if (btn) btn.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
+  /* ----- 업체별 재고·정산 상세 (타임라인 + 개별 수정/삭제) ----- */
+  function openStockDetail(id) {
+    const a = S.accounts.find((x) => x.id === id);
+    if (!a) return;
+    S.detailId = id;
+    const inv = S.inventory
+      .filter((x) => x.account_id === id)
+      .slice()
+      .sort((x, y) => String(y.moved_at || '').localeCompare(String(x.moved_at || '')) || String(y.created_at || '').localeCompare(String(x.created_at || '')));
+    const pay = S.payments
+      .filter((x) => x.account_id === id)
+      .slice()
+      .sort((x, y) => String(y.entry_date || '').localeCompare(String(x.entry_date || '')) || String(y.created_at || '').localeCompare(String(x.created_at || '')));
+    const bal = balanceOf(id);
+    const invRow = (r) => {
+      const d = invDelta(r);
+      const track = trackText(r);
+      return `<div class="inv-tl-item">
+        <button type="button" class="inv-tl-main" data-act="inv-edit" data-id="${esc(r.id)}">
+          <span class="inv-tl-top">
+            <span class="inv-tl-date">${esc(r.moved_at ? shortDate(r.moved_at) : '날짜 없음')}</span>
+            <span class="it-badge ${itemCls(r.item)}">${esc(r.item)}</span>
+            <span class="mv-badge ${moveCls(r.move_type)}">${esc(r.move_type)}</span>
+            <b class="inv-tl-qty ${d < 0 ? 'minus' : 'plus'}">${d > 0 ? '+' : ''}${won(d)}개</b>
+          </span>
+          <span class="inv-tl-meta">${[r.unit_price != null ? `단가 ${won(r.unit_price)}원` : '', track].filter(Boolean).map(esc).join(' · ')}</span>
+          ${r.note ? `<span class="inv-tl-note">${esc(r.note)}</span>` : ''}
+        </button>
+        <button type="button" class="inv-tl-del" data-act="del-inventory" data-id="${esc(r.id)}" aria-label="재고 기록 삭제">삭제</button>
+      </div>`;
+    };
+    const payRow = (r) => {
+      const eff = payEffect(r);
+      const track = trackText(r);
+      return `<div class="inv-tl-item">
+        <button type="button" class="inv-tl-main" data-act="pay-edit" data-id="${esc(r.id)}">
+          <span class="inv-tl-top">
+            <span class="inv-tl-date">${esc(r.entry_date ? shortDate(r.entry_date) : '날짜 없음')}</span>
+            <span class="pt-badge ${payCls(r.entry_type)}">${esc(r.entry_type)}</span>
+            <b class="inv-tl-qty ${eff < 0 ? 'minus' : 'plus'}">${eff > 0 ? '+' : '−'}${won(Math.abs(Number(r.amount || 0)))}원</b>
+          </span>
+          <span class="inv-tl-meta">${[r.method || '', track].filter(Boolean).map(esc).join(' · ')}</span>
+          ${r.note ? `<span class="inv-tl-note">${esc(r.note)}</span>` : ''}
+        </button>
+        <button type="button" class="inv-tl-del" data-act="del-payment" data-id="${esc(r.id)}" aria-label="입금·청구 삭제">삭제</button>
+      </div>`;
+    };
+    const body = `
+      <div class="detail-head">
+        <h2>${esc(a.name)}</h2>
+        <div class="tags">${a.region ? pill(a.region) : ''}${a.industry ? pill(a.industry) : ''}${a.status ? pill(normStatus(a.status), statusTone(a.status)) : ''}</div>
+      </div>
+      <div class="inv-detail-stats">
+        <div class="ids-box mung"><span>숙주</span><b>${won(stockOf(id, '숙주'))}개</b></div>
+        <div class="ids-box bean"><span>콩나물</span><b>${won(stockOf(id, '콩나물'))}개</b></div>
+        <div class="ids-box bal ${bal > 0 ? 'due' : ''}"><span>미수금</span><b>${bal > 0 ? won(bal) + '원' : bal < 0 ? '선입금 ' + won(-bal) + '원' : '정산 완료'}</b></div>
+      </div>
+      <div class="quick quick-3 inv-quick">
+        <button class="primary" data-act="inv-add" data-id="${esc(id)}" data-detail="1">${ICON.plus}재고 기록</button>
+        <button class="warn" data-act="inv-return" data-id="${esc(id)}" data-detail="1">반품·교체</button>
+        <button class="green" data-act="pay-add" data-id="${esc(id)}" data-detail="1">입금/청구</button>
+      </div>
+      <section class="section">
+        <div class="section-head"><h2>재고 기록<span class="count">${inv.length}</span></h2><span class="more">눌러서 수정</span></div>
+        <div class="inv-tl-list">${inv.length ? inv.map(invRow).join('') : '<div class="empty inv-empty">재고 기록 없음</div>'}</div>
+      </section>
+      <section class="section">
+        <div class="section-head"><h2>입금·청구<span class="count">${pay.length}</span></h2><span class="more">눌러서 수정</span></div>
+        <div class="inv-tl-list">${pay.length ? pay.map(payRow).join('') : '<div class="empty inv-empty">입금·청구 기록 없음</div>'}</div>
+      </section>
+      <button type="button" class="close-btn" data-act="close-sheet">닫기</button>
+      <div style="height:4px"></div>`;
+    openSheet({ title: '재고·정산 상세', body });
   }
 
   /* ----- 방문 기록 폼 ----- */
@@ -2463,12 +3201,81 @@
         break;
       case 'go-settings':
         closeSheet();
-        S.tab = 'settings';
+        if (S.tab !== 'settings') {
+          S.prevTab = S.tab;
+          S.tab = 'settings';
+        }
+        render();
+        window.scrollTo(0, 0);
+        break;
+      case 'settings-back':
+        S.tab = S.prevTab && S.prevTab !== 'settings' ? S.prevTab : 'inventory';
         render();
         window.scrollTo(0, 0);
         break;
       case 'logout':
         if (confirm('로그아웃할까요?')) await doSignOut();
+        break;
+      case 'inv-filter':
+        S.invFilter = btn.dataset.filter || 'all';
+        render();
+        break;
+      case 'clear-invq':
+        S.invQ = '';
+        render();
+        break;
+      case 'inv-add':
+        openStockForm({ accountId: id || '', returnDetail: btn.dataset.detail === '1' });
+        break;
+      case 'inv-return':
+        openStockForm({ accountId: id || '', mode: 'return', returnDetail: btn.dataset.detail === '1' });
+        break;
+      case 'pay-add':
+        openPaymentForm({ accountId: id || '', entryType: btn.dataset.type || '입금', returnDetail: btn.dataset.detail === '1' });
+        break;
+      case 'inv-detail':
+        if (id) openStockDetail(id);
+        break;
+      case 'inv-edit':
+        if (id) openStockForm({ editId: id, returnDetail: true });
+        break;
+      case 'pay-edit':
+        if (id) openPaymentForm({ editId: id, returnDetail: true });
+        break;
+      case 'del-inventory': {
+        const r = S.inventory.find((x) => x.id === id);
+        if (!r) break;
+        const acc = S.accounts.find((a) => a.id === r.account_id);
+        if (!confirm(`로그인한 [${myName()}] 님 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n${r.moved_at || ''} ${r.item || ''} ${r.move_type || ''} ${r.qty || ''}개 기록을 삭제합니다.${acc ? `\n(${acc.name})` : ''}`)) break;
+        const back = r.account_id;
+        try {
+          await deleteRow('inventory_logs', id);
+          await loadAll();
+          reopenDetailIfPossible(back);
+          toast('삭제했어요');
+        } catch (err) {
+          toast('삭제 실패: ' + err.message);
+        }
+        break;
+      }
+      case 'del-payment': {
+        const r = S.payments.find((x) => x.id === id);
+        if (!r) break;
+        const acc = S.accounts.find((a) => a.id === r.account_id);
+        if (!confirm(`로그인한 [${myName()}] 님 이름으로 삭제 기록이 남습니다. 정말 삭제할까요?\n\n${r.entry_date || ''} ${r.entry_type || ''} ${won(r.amount)}원 기록을 삭제합니다.${acc ? `\n(${acc.name})` : ''}`)) break;
+        const back = r.account_id;
+        try {
+          await deleteRow('payment_logs', id);
+          await loadAll();
+          reopenDetailIfPossible(back);
+          toast('삭제했어요');
+        } catch (err) {
+          toast('삭제 실패: ' + err.message);
+        }
+        break;
+      }
+      case 'back-sheet':
+        backSheet();
         break;
       case 'edit-display-name':
         openDisplayNameForm();
